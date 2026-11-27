@@ -1,0 +1,200 @@
+# Extracted from test-scaffold.R:196
+
+# setup ------------------------------------------------------------------------
+library(testthat)
+test_env <- simulate_test_env(package = "bottleneck", path = "..")
+attach(test_env, warn.conflicts = FALSE)
+
+# prequel ----------------------------------------------------------------------
+impls <- list(
+  savvy = list(
+    code = c(
+      "use savvy::{savvy, savvy_err, NotAvailableValue, OwnedRealSexp, Sexp, TypedSexp};",
+      "",
+      "#[savvy]",
+      "fn running_mean_rs(x: Sexp, k: Sexp) -> savvy::Result<savvy::Sexp> {",
+      "    let xs: Vec<f64> = match x.into_typed() {",
+      "        TypedSexp::Real(v) => v.to_vec(),",
+      "        TypedSexp::Integer(v) => v",
+      "            .iter()",
+      "            .map(|&i| if i.is_na() { f64::na() } else { i as f64 })",
+      "            .collect(),",
+      "        _ => return Err(savvy_err!(\"`x` must be numeric\")),",
+      "    };",
+      "    let kk = match k.into_typed() {",
+      "        TypedSexp::Real(v) => v.as_slice()[0],",
+      "        TypedSexp::Integer(v) => v.as_slice()[0] as f64,",
+      "        _ => return Err(savvy_err!(\"`k` must be numeric\")),",
+      "    };",
+      "    if kk < 1.0 {",
+      "        return Err(savvy_err!(\"`k` must be >= 1\"));",
+      "    }",
+      "    let kk = kk as usize;",
+      "    let n = xs.len();",
+      "    let mut out = OwnedRealSexp::new(n)?;",
+      "    for i in 0..n {",
+      "        out.set_na(i)?;",
+      "    }",
+      "    if n >= kk {",
+      "        for i in (kk - 1)..n {",
+      "            let mut s = 0.0;",
+      "            for j in (i + 1 - kk)..=i {",
+      "                s += xs[j];",
+      "            }",
+      "            out[i] = s / kk as f64;",
+      "        }",
+      "    }",
+      "    Ok(out.into())",
+      "}")),
+  extendr = list(
+    code = c(
+      "use extendr_api::prelude::*;",
+      "",
+      "#[extendr]",
+      "fn running_mean_rs(x: Robj, k: Robj) -> extendr_api::Result<Doubles> {",
+      "    let xs: Vec<f64> = match x.rtype() {",
+      "        Rtype::Doubles => x.as_real_vector().unwrap(),",
+      "        Rtype::Integers => x",
+      "            .as_integer_vector()",
+      "            .unwrap()",
+      "            .iter()",
+      "            .map(|&i| if i == i32::MIN { f64::na() } else { i as f64 })",
+      "            .collect(),",
+      "        _ => return Err(Error::Other(\"`x` must be numeric\".into())),",
+      "    };",
+      "    let kk = match k.as_real().or_else(|| k.as_integer().map(|v| v as f64)) {",
+      "        Some(v) => v,",
+      "        None => return Err(Error::Other(\"`k` must be numeric\".into())),",
+      "    };",
+      "    if kk < 1.0 {",
+      "        return Err(Error::Other(\"`k` must be >= 1\".into()));",
+      "    }",
+      "    let kk = kk as usize;",
+      "    let n = xs.len();",
+      "    let mut out = vec![Rfloat::na(); n];",
+      "    if n >= kk {",
+      "        for i in (kk - 1)..n {",
+      "            let mut s = 0.0;",
+      "            for j in (i + 1 - kk)..=i {",
+      "                s += xs[j];",
+      "            }",
+      "            out[i] = Rfloat::from(s / kk as f64);",
+      "        }",
+      "    }",
+      "    Ok(Doubles::from_values(out))",
+      "}",
+      "",
+      "extendr_module! {",
+      "    mod running_mean;",
+      "    fn running_mean_rs;",
+      "}")),
+  c = list(
+    file = "running_mean.c",
+    code = c(
+      "#include <R.h>", "#include <Rinternals.h>",
+      "SEXP C_running_mean(SEXP x, SEXP k) {",
+      "  if (!Rf_isNumeric(x)) Rf_error(\"`x` must be numeric\");",
+      "  int kk = Rf_asInteger(k);",
+      "  if (kk < 1) Rf_error(\"`k` must be >= 1\");",
+      "  x = PROTECT(Rf_coerceVector(x, REALSXP));",
+      "  R_xlen_t n = XLENGTH(x);",
+      "  SEXP out = PROTECT(Rf_allocVector(REALSXP, n));",
+      "  double *o = REAL(out); const double *p = REAL(x);",
+      "  for (R_xlen_t i = 0; i < n; i++) o[i] = NA_REAL;",
+      "  for (R_xlen_t i = kk - 1; i < n; i++) {",
+      "    double s = 0;",
+      "    for (R_xlen_t j = i - kk + 1; j <= i; j++) s += p[j];",
+      "    o[i] = s / kk;",
+      "  }",
+      "  UNPROTECT(2);",
+      "  return out;",
+      "}")),
+  cpp11 = list(
+    file = "running_mean.cpp",
+    code = c(
+      "#include <cpp11.hpp>",
+      "[[cpp11::register]]",
+      "cpp11::writable::doubles running_mean_cpp(SEXP x, SEXP k) {",
+      "  if (!Rf_isNumeric(x)) cpp11::stop(\"`x` must be numeric\");",
+      "  int kk = Rf_asInteger(k);",
+      "  if (kk < 1) cpp11::stop(\"`k` must be >= 1\");",
+      "  cpp11::doubles xd(Rf_coerceVector(x, REALSXP));",
+      "  R_xlen_t n = xd.size();",
+      "  cpp11::writable::doubles out(n);",
+      "  for (R_xlen_t i = 0; i < n; i++) out[i] = NA_REAL;",
+      "  for (R_xlen_t i = kk - 1; i < n; i++) {",
+      "    double s = 0;",
+      "    for (R_xlen_t j = i - kk + 1; j <= i; j++) s += xd[j];",
+      "    out[i] = s / kk;",
+      "  }",
+      "  return out;",
+      "}")),
+  rcpp = list(
+    file = "running_mean.cpp",
+    code = c(
+      "#include <Rcpp.h>",
+      "// [[Rcpp::export]]",
+      "Rcpp::NumericVector running_mean_cpp(SEXP x, SEXP k) {",
+      "  if (!Rf_isNumeric(x)) Rcpp::stop(\"`x` must be numeric\");",
+      "  int kk = Rf_asInteger(k);",
+      "  if (kk < 1) Rcpp::stop(\"`k` must be >= 1\");",
+      "  Rcpp::NumericVector xd(x);",
+      "  R_xlen_t n = xd.size();",
+      "  Rcpp::NumericVector out(n, NA_REAL);",
+      "  for (R_xlen_t i = kk - 1; i < n; i++) {",
+      "    double s = 0;",
+      "    for (R_xlen_t j = i - kk + 1; j <= i; j++) s += xd[j];",
+      "    out[i] = s / kk;",
+      "  }",
+      "  return out;",
+      "}"))
+)
+scaffold_roundtrip <- function(backend) {
+  skip_on_cran()
+  skip_if_not(nzchar(Sys.which("gcc")) || nzchar(Sys.which("cc")), "no C compiler")
+  skip_if_not_installed("pkgbuild")
+  if (backend == "cpp11") { skip_if_not_installed("cpp11"); skip_if_not_installed("decor") }
+  if (backend == "rcpp") skip_if_not_installed("Rcpp")
+  if (backend %in% c("extendr", "savvy")) {
+    skip_if_not(identical(Sys.getenv("BN_TEST_RUST"), "true"), "set BN_TEST_RUST=true (needs cargo and network)")
+    skip_if_not(nzchar(Sys.which("cargo")), "no cargo")
+    skip_if_not_installed(if (backend == "extendr") "rextendr" else "savvy")
+  }
+
+  path <- local_fixture()
+  suppressMessages(bn_record(path, "running_mean", scale_factors = 2, max_elements = 2e4))
+  res <- suppressMessages(capture.output(
+    sc <- bn_scaffold(path, "running_mean", backend = backend)))
+
+  # Files and wrapper are in place and the stub builds.
+  expect_equal(sc$build, "ok")
+  stub <- file.path(path, sc$stub)
+  expect_true(file.exists(stub))
+  rsrc <- readLines(file.path(path, "R", "numeric.R"))
+  expect_true(any(grepl("^\\.running_mean_r <- function", rsrc)))
+  expect_true(any(grepl("^running_mean <- function\\(x, k = 3L\\)", rsrc)))
+  expect_true(any(grepl("bottleneck.disable", rsrc, fixed = TRUE)))
+  expect_true(file.exists(file.path(path, ".bottleneck", "candidates", "running_mean",
+                                    "orig", "numeric.R")))
+  expect_match(desc_get(path, "Config/bottleneck/backend"), backend)
+
+  # The stub fails verification with a readable reason, and the kill switch works.
+  capture.output(v <- bn_verify(path, "running_mean", fresh = FALSE))
+  expect_equal(v$status, "fail")
+  expect_match(v$failures[[1]]$actual, "not implemented")
+  expect_true(isTRUE(v$kill_switch_ok))
+
+  # Re-running is idempotent and never clobbers the stub.
+  before <- readLines(file.path(path, "R", "numeric.R"))
+  capture.output(sc2 <- bn_scaffold(path, "running_mean", backend = backend))
+  expect_identical(readLines(file.path(path, "R", "numeric.R")), before)
+
+  # A real implementation passes.
+  writeLines(impls[[backend]]$code, stub)
+  capture.output(bn_scaffold(path, "running_mean", backend = backend))
+  capture.output(v <- bn_verify(path, "running_mean", fresh = FALSE))
+  expect_equal(v$status, "pass", info = paste(unlist(v$failures[[1]]), collapse = "\n"))
+}
+
+# test -------------------------------------------------------------------------
+scaffold_roundtrip("cpp11")

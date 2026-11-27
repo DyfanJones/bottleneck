@@ -1,0 +1,37 @@
+Package: bottleneck
+Title: Find Slow R Functions Worth Porting to Compiled Code
+Version: 0.0.0.9000
+Authors@R:
+    person("Dyfan", "Jones", email = "you@example.com", role = c("aut", "cre"))
+Description: Profiles an R package's own workload (tests, examples or a
+    user-supplied script) to find the functions where time is spent, scores
+    how portable each one is to compiled code, records real calls, and
+    writes briefs that a coding agent can use to port a function to C,
+    'Rcpp', 'cpp11', 'savvy' or 'extendr'. Ports are verified by replaying
+    recorded calls against the original R implementation and benchmarked
+    old versus new.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Depends: R (>= 4.1.0)
+Imports:
+    bench,
+    digest,
+    jsonlite,
+    pkgload,
+    utils,
+    tools,
+    compiler,
+    codetools
+Suggests:
+    pkgbuild,
+    Rcpp,
+    cpp11,
+    rextendr,
+    roxygen2,
+    testthat (>= 3.0.0),
+    waldo,
+    qs2,
+    withr
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.1

@@ -1,0 +1,259 @@
+#' Verify a port against recorded calls
+#'
+#' Reloads the package (rebuilding compiled code), replays every recorded,
+#' edge and scaled case through the current `fn`, and compares with what the
+#' original R implementation returned. Writes `verify.json`, designed for a
+#' coding agent to act on: each failure gives the case, a short description of
+#' the inputs, expected vs actual and a diff.
+#'
+#' Rules for "the same":
+#' * if the original errored, the port must error (messages may differ),
+#' * otherwise the port must not error, `typeof()` and `class()` must match,
+#'   and values must be equal within `tolerance` with attributes checked,
+#' * a different number of warnings is reported as a note, not a failure.
+#'
+#' @inheritParams bn_record
+#' @param tolerance Numeric tolerance passed to [all.equal()].
+#' @param max_failures How many failures to describe in full.
+#' @param fresh Run in a fresh R process (recommended: compiled code is
+#'   rebuilt and reloaded cleanly). Falls back to the current session if
+#'   bottleneck isn't installed.
+#' @return The verify result (invisibly).
+#' @export
+bn_verify <- function(path = ".", fn, tolerance = 1e-9, max_failures = 5,
+                      fresh = TRUE) {
+  path <- normalizePath(path, mustWork = TRUE)
+  if (!dir.exists(file.path(candidate_dir(path, fn), "calls"))) {
+    stop("No recordings for '", fn, "'. Run bn_record() or bn_port() first.", call. = FALSE)
+  }
+  res <- if (fresh && can_run_fresh()) {
+    progress <- tempfile("bn-progress-")
+    tryCatch(
+      run_fresh("verify_impl", list(path = path, fn = fn, tolerance = tolerance,
+                                    max_failures = max_failures, progress = progress)),
+      error = function(e) {
+        # Exit status >= 128 means the process was killed by a signal
+        # (segfault, abort); anything else is an ordinary R error.
+        if (inherits(e, "bn_fresh_failed") && e$status >= 128) {
+          crash_result(path, fn, progress, conditionMessage(e))
+        } else {
+          stop(e)
+        }
+      })
+  } else {
+    verify_impl(path, fn, tolerance, max_failures)
+  }
+  print_verify(res)
+  invisible(res)
+}
+
+verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress = NULL) {
+  ns <- load_pkg(path)
+  cdir <- candidate_dir(path, fn)
+  f <- ns[[fn]]
+  ported <- exists(orig_name(fn), envir = ns, inherits = FALSE)
+
+  cases <- c(load_cases(file.path(cdir, "calls")),
+             load_cases(file.path(cdir, "edge")),
+             load_cases(file.path(cdir, "scale")))
+
+  failures <- list()
+  notes <- character()
+  counts <- list()
+  n_fail <- 0L
+  advisory <- character()
+  warn_mismatch <- 0L
+  for (case in cases) {
+    # If the compiled code takes the process down, this says which case did.
+    if (!is.null(progress)) writeLines(c(case$id, case$label %||% ""), progress)
+    k <- case$kind
+    counts[[k]] <- counts[[k]] %||% list(total = 0L, passed = 0L)
+    counts[[k]]$total <- counts[[k]]$total + 1L
+    actual <- run_capture(f, case$args)
+    cmp <- compare_outcome(case$expected, actual, tolerance)
+    if (length(case$expected$warnings) != length(actual$warnings)) {
+      warn_mismatch <- warn_mismatch + 1L
+    }
+    if (cmp$ok) {
+      counts[[k]]$passed <- counts[[k]]$passed + 1L
+      if (!is.null(cmp$note)) notes <- c(notes, sprintf("%s: %s", case$id, cmp$note))
+    } else if (isTRUE(case$advisory)) {
+      counts[[k]]$passed <- counts[[k]]$passed + 1L
+      advisory <- c(advisory, sprintf("%s (%s): the original accepts this input, the port does not", case$id, case$label))
+    } else {
+      n_fail <- n_fail + 1L
+      if (length(failures) < max_failures) {
+        failures[[length(failures) + 1L]] <- list(
+          case = case$id, kind = k, label = case$label %||% NULL,
+          reason = cmp$reason,
+          args = lapply(case$args, describe_obj),
+          expected = outcome_text(case$expected),
+          actual = outcome_text(actual),
+          diff = cmp$diff
+        )
+      }
+    }
+  }
+  if (length(advisory)) {
+    notes <- c(notes, sprintf("advisory (not a failure): %d wrong-type input(s) accepted by the original but not by the port, e.g. %s",
+                              length(advisory), advisory[1]))
+  }
+  if (warn_mismatch) {
+    notes <- c(notes, sprintf("%d cases raised a different number of warnings than the original", warn_mismatch))
+  }
+
+  if (!ported) {
+    notes <- c(notes, sprintf("not ported yet: no %s() found, so this compared the R original with itself", orig_name(fn)))
+  }
+
+  evidence <- evidence_rating(counts)
+  status <- if (n_fail > 0) "fail" else if (!ported) "not_ported" else "pass"
+  res <- list(
+    fn = fn, status = status, ported = ported,
+    created = format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"),
+    total = length(cases), passed = length(cases) - n_fail, failed = n_fail,
+    by_kind = counts, evidence = evidence,
+    failures = failures,
+    notes = utils::head(unique(notes), 20)
+  )
+  write_json(res, file.path(cdir, "verify.json"))
+  if (status == "pass") {
+    try(bn_status(path, fn, "verified"), silent = TRUE)
+  } else if (status == "fail" && candidate_status(path, fn) %in% c("pending", "verified")) {
+    try(bn_status(path, fn, "in_progress"), silent = TRUE)
+  }
+  res
+}
+
+# The verification process died (segfault, abort from an uncaught C++ or Rust
+# panic). Say which case was running, so the agent can fix that input.
+crash_result <- function(path, fn, progress, why) {
+  last <- if (file.exists(progress)) readLines(progress, warn = FALSE) else character()
+  id <- if (length(last)) last[1] else NA_character_
+  label <- if (length(last) > 1) last[2] else ""
+  res <- list(
+    fn = fn, status = "crash", ported = TRUE,
+    created = format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"),
+    total = 0L, passed = 0L, failed = 1L, by_kind = list(),
+    evidence = list(level = "weak", recorded = 0L, edge = 0L, scale = 0L, reasons = character()),
+    failures = list(list(
+      case = id, kind = "crash", label = label,
+      reason = "the R process crashed while running this case",
+      args = list(), expected = "", actual = "process crash",
+      diff = c("Likely an uncaught C++ exception, a Rust panic across the FFI boundary, or an out-of-bounds access.",
+               "Check argument types and lengths before using them, and turn failures into R errors (Rcpp::stop, cpp11::stop, Rf_error, savvy_err!).",
+               why))),
+    notes = character())
+  write_json(res, file.path(candidate_dir(path, fn), "verify.json"))
+  res
+}
+
+# How much a pass is worth. A port that passes 1 case has proved little, and
+# the tool should say so instead of printing PASS.
+evidence_rating <- function(counts) {
+  n <- function(k) counts[[k]]$total %||% 0L
+  rec <- n("recorded"); edge <- n("edge"); scale <- n("scale")
+  reasons <- character()
+  if (rec < 5) reasons <- c(reasons, sprintf("only %d recorded call(s); record a workload that calls it with more varied inputs", rec))
+  if (edge < 5) reasons <- c(reasons, sprintf("only %d derived edge case(s)", edge))
+  if (scale == 0) reasons <- c(reasons, "no scaled cases, so large-input behaviour is untested")
+  level <- if (rec < 5 || edge < 5) "weak"
+           else if (rec >= 20 && edge >= 20 && scale >= 1) "strong"
+           else "ok"
+  list(level = level, recorded = rec, edge = edge, scale = scale, reasons = reasons)
+}
+
+compare_outcome <- function(expected, actual, tolerance) {
+  if (!is.null(expected$error)) {
+    if (is.null(actual$error)) {
+      return(list(ok = FALSE, reason = "expected an error, got a value",
+                  diff = paste("original error:", expected$error$message)))
+    }
+    note <- if (!identical(expected$error$message, actual$error$message)) "error message differs" else NULL
+    return(list(ok = TRUE, note = note))
+  }
+  if (!is.null(actual$error)) {
+    return(list(ok = FALSE, reason = "unexpected error",
+                diff = paste("error:", actual$error$message)))
+  }
+  e <- expected$value; a <- actual$value
+  if (identical(e, a)) return(list(ok = TRUE))
+  if (!identical(typeof(e), typeof(a))) {
+    return(list(ok = FALSE, reason = sprintf("type differs: expected %s, got %s", typeof(e), typeof(a)),
+                diff = value_diff(e, a, tolerance = tolerance)))
+  }
+  if (!identical(class(e), class(a))) {
+    return(list(ok = FALSE, reason = sprintf("class differs: expected %s, got %s",
+                                             paste(class(e), collapse = "/"), paste(class(a), collapse = "/")),
+                diff = value_diff(e, a, tolerance = tolerance)))
+  }
+  ae <- all.equal(e, a, tolerance = tolerance, check.attributes = TRUE)
+  if (isTRUE(ae)) return(list(ok = TRUE))
+  list(ok = FALSE, reason = "values differ", diff = value_diff(e, a, ae, tolerance = tolerance))
+}
+
+value_diff <- function(e, a, ae = NULL, tolerance = 1e-9) {
+  if (requireNamespace("waldo", quietly = TRUE)) {
+    d <- waldo::compare(e, a, x_arg = "expected", y_arg = "actual", max_diffs = 5,
+                        tolerance = tolerance)
+    out <- unlist(strsplit(paste(as.character(d), collapse = "\n"), "\n"))
+  } else {
+    out <- if (is.null(ae)) as.character(all.equal(e, a)) else as.character(ae)
+  }
+  out <- gsub("\033\\[[0-9;]*m", "", out)  # strip ANSI colour
+  utils::head(out, 15)
+}
+
+outcome_text <- function(o) {
+  if (!is.null(o$error)) return(paste("error:", o$error$message))
+  describe_obj(o$value)
+}
+
+print_verify <- function(res) {
+  cat(sprintf("\nbottleneck verify: %s -> %s (%d/%d passed)\n", res$fn,
+              toupper(res$status), res$passed, res$total))
+  for (f in res$failures) {
+    cat(sprintf("  %s [%s]: %s\n", f$case, f$kind, f$reason))
+  }
+  ev <- res$evidence
+  if (!is.null(ev)) {
+    cat(sprintf("  evidence: %s (%d recorded, %d edge, %d scaled)\n", ev$level,
+                ev$recorded, ev$edge, ev$scale))
+    if (identical(ev$level, "weak") && identical(res$status, "pass")) {
+      cat("  WEAK: passing is not strong evidence of equivalence.\n")
+      for (r in ev$reasons) cat("    -", r, "\n")
+    }
+  }
+  for (n in utils::head(res$notes, 5)) cat("  note:", n, "\n")
+  cat("Details in .bottleneck/candidates/", res$fn, "/verify.json\n", sep = "")
+  invisible()
+}
+
+# Fresh-process execution ------------------------------------------------------
+
+can_run_fresh <- function() {
+  # A development session (load_all) would start the *installed* copy, which
+  # may be an older version of this code.
+  !isTRUE(tryCatch(pkgload::is_dev_package("bottleneck"), error = function(e) FALSE)) &&
+    nzchar(system.file(package = "bottleneck")) &&
+    nzchar(Sys.which("Rscript")) &&
+    !isTRUE(getOption("bottleneck.in_fresh"))
+}
+
+run_fresh <- function(fun, args) {
+  in_file <- tempfile(fileext = ".rds")
+  out_file <- tempfile(fileext = ".rds")
+  saveRDS(list(fun = fun, args = args), in_file)
+  script <- sprintf(paste0(
+    "options(bottleneck.in_fresh = TRUE); job <- readRDS('%s'); ",
+    "res <- do.call(getFromNamespace(job$fun, 'bottleneck'), job$args); ",
+    "saveRDS(res, '%s')"), in_file, out_file)
+  status <- system2("Rscript", c("-e", shQuote(script)))
+  if (status != 0 || !file.exists(out_file)) {
+    stop(structure(class = c("bn_fresh_failed", "error", "condition"), list(
+      message = paste0("Fresh R process failed (status ", status,
+                       "). Re-run with fresh = FALSE to debug."),
+      call = NULL, status = status)))
+  }
+  readRDS(out_file)
+}

@@ -1,0 +1,54 @@
+#!/usr/bin/env Rscript
+# bottleneck command line interface.
+#
+#   bottleneck scan   [--path .] [--workload tests|examples|file.R]
+#   bottleneck record <fn> [--path .]
+#   bottleneck port   <fn> [--path .] [--backend extendr|savvy|rcpp|cpp11|c]
+#   bottleneck verify <fn> [--path .]
+#   bottleneck bench  <fn> [--path .]
+#   bottleneck status <fn> <pending|in_progress|verified|merged|abandoned> [--reason "..."]
+#   bottleneck report [--path .]
+#
+# Install on your PATH with:
+#   ln -s "$(Rscript -e 'cat(system.file("bin/bottleneck", package = "bottleneck"))')" ~/.local/bin/bottleneck
+
+args <- commandArgs(trailingOnly = TRUE)
+usage <- function() {
+  cat("usage: bottleneck <scan|record|port|verify|bench|status|report> [fn] [options]\n")
+  quit(status = 1)
+}
+if (!length(args)) usage()
+
+cmd <- args[1]
+rest <- args[-1]
+opt <- list()
+pos <- character()
+i <- 1
+while (i <= length(rest)) {
+  a <- rest[i]
+  if (startsWith(a, "--")) {
+    opt[[sub("^--", "", a)]] <- rest[i + 1]
+    i <- i + 2
+  } else {
+    pos <- c(pos, a)
+    i <- i + 1
+  }
+}
+path <- if (is.null(opt$path)) "." else opt$path
+need_fn <- function() { if (!length(pos)) usage(); pos[1] }
+
+suppressPackageStartupMessages(library(bottleneck))
+switch(cmd,
+  scan = bn_scan(path, workload = opt$workload),
+  record = bn_record(path, need_fn(), workload = opt$workload),
+  port = bn_port(path, need_fn(), backend = opt$backend, workload = opt$workload),
+  verify = {
+    res <- bn_verify(path, need_fn())
+    quit(status = if (identical(res$status, "fail")) 1 else 0)
+  },
+  bench = bn_bench(path, need_fn()),
+  status = bn_status(path, need_fn(), pos[2], reason = opt$reason),
+  report = bn_report(path, workload = opt$workload),
+  usage()
+)
+invisible()

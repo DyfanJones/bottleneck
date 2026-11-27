@@ -1,0 +1,5 @@
+export(count_words)
+export(running_mean)
+export(fetch_json)
+export(log_summary)
+export(describe)

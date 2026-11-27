@@ -1,0 +1,9 @@
+Package: slowpkg
+Title: Deliberately Slow Functions for Testing bottleneck
+Version: 0.1.0
+Authors@R: person("Test", "Person", role = c("aut", "cre"), email = "t@example.com")
+Description: Fixture package with slow loops, network calls and I/O.
+License: MIT
+Encoding: UTF-8
+Suggests: testthat (>= 3.0.0)
+Config/testthat/edition: 3

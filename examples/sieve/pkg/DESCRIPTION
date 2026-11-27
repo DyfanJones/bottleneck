@@ -1,0 +1,6 @@
+Package: sieve
+Title: Example with a known bottleneck
+Version: 0.0.1
+Description: A tiny package used to check bottleneck.
+License: MIT + file LICENSE
+Encoding: UTF-8
