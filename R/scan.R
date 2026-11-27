@@ -30,7 +30,9 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   ns <- load_pkg(path)
   pkg <- environmentName(ns)
   fns <- ns_functions(ns)
-  fns <- fns[!grepl("^\\..*_r$", fns)]  # preserved originals of ported fns
+  originals_kept <- fns[grepl("^\\..+_r$", fns)]  # preserved originals of ported fns
+  fns <- setdiff(fns, originals_kept)
+  ported <- intersect(sub("^\\.(.*)_r$", "\\1", originals_kept), fns)
   msg("scanning %s (%d functions), workload: %s", pkg, length(fns),
       describe_workload(wl))
 
@@ -38,6 +40,8 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   names(locations) <- fns
 
   analysis <- analyse_all(ns, fns)
+  # Already compiled: never a port target. A ported function is "done", not this.
+  compiled <- setdiff(Filter(function(n) is_binding(get(n, envir = ns), fns), fns), ported)
 
   # One set of hooked functions serves every pass. The hook is injected once and
   # compiled once, and the counter's switch turns it off for the profile and on
@@ -82,20 +86,18 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   counts <- counter_table(counter)
   edges <- counter_edges(counter)
 
-  # What one hook cost in this run: the slowdown of the counting pass over the
-  # profiled one, spread over the hooked calls. It grows with call depth, so the
-  # calibrated figure is only a floor.
-  overhead <- calibrate_overhead()
-  if (ok && sum(counts$calls) > 0) {
-    overhead <- max(overhead, (t_count - total_s) / sum(counts$calls))
-  }
-  # A function's time contains its own hooks and those of everything it called;
-  # the counter recorded how many that was.
+  cost <- calibrate_overhead()
+  overhead <- hook_overhead(cost$full, if (ok) t_count - total_s else 0, sum(counts$calls))
   if (nrow(counts)) {
-    counts$self_s <- pmax(0, counts$self_s - counts$calls * overhead)
-    counts$incl_s <- pmin(total_s, pmax(0, counts$incl_s - counts$hooks * overhead))
+    direct <- vapply(counts$fn, function(f) sum(edges$n[edges$caller == f]), 0)
+    counts$self_s <- remove_hook_self_time(counts$self_s, counts$calls, direct, overhead, cost$inner)
+    counts$incl_s <- pmin(total_s, remove_hook_time(counts$incl_s, counts$hooks, counts$acts,
+                                                    overhead, cost$inner))
   }
-  if (nrow(edges)) edges$time_s <- pmin(total_s, pmax(0, edges$time_s - edges$hooks * overhead))
+  if (nrow(edges)) {
+    edges$time_s <- pmin(total_s, remove_hook_time(edges$time_s, edges$hooks, edges$acts,
+                                                   overhead, cost$inner))
+  }
 
   timing <- merge(
     data.frame(fn = fns, stringsAsFactors = FALSE),
@@ -124,7 +126,8 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   entry_of <- character()   # member of a recursive group -> the function to port
   for (i in seq_len(nrow(hot))) {
     f <- hot$fn[i]
-    chain <- climb_to_target(f, edges, timing, analysis, loop_ratio)
+    chain <- climb_to_target(f, edges, timing, analysis, loop_ratio,
+                             closed = c(compiled, ported))
     tgt <- chain[length(chain)]
     group <- recursion_group(tgt, analysis)
     if (length(group) > 1L) {
@@ -138,6 +141,18 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
     targets[[tgt]]$hot <- unique(c(targets[[tgt]]$hot, f))
     if (length(chain) > 1) targets[[tgt]]$chain[[f]] <- chain
   }
+
+  targets <- targets[setdiff(names(targets), compiled)]
+  # Compiled code worth knowing about. The binding behind a port is part of that
+  # port's own row, so it isn't listed again.
+  behind_ports <- unlist(lapply(analysis[ported], `[[`, "internal_calls"))
+  native <- timing[timing$fn %in% setdiff(compiled, behind_ports) &
+                     timing$share >= min_share, , drop = FALSE]
+  native <- native[order(-native$share), , drop = FALSE]
+  native <- lapply(seq_len(nrow(native)), function(i) {
+    list(fn = native$fn[i], total_time_ms = round(1000 * native$time_s[i], 2),
+         share = round(native$share[i], 4), calls = native$calls[i])
+  })
 
   # Pass 3 (hooks on again): how many times package code calls the base R
   # functions that showed up in the profile, and, for the functions that will
@@ -194,6 +209,10 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
     if (length(others)) {
       notes <- c(notes, sprintf("calls itself through %s: ported together", paste(others, collapse = ", ")))
     }
+    if (t$fn %in% ported) {
+      # what the static checks say about the wrapper is of no use to anyone
+      notes <- sprintf("ported: runs compiled code (the R original is kept as %s)", orig_name(t$fn))
+    }
     loc <- locations[[t$fn]]
     total_ms <- 1000 * row$time_s
     for (i in which(lazy$outer == t$fn)) {
@@ -216,6 +235,7 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
       base_fraction = if (enough) round(rr$base / rr$on_stack, 3) else NULL,
       base_small_fraction = if (enough) base_info[[t$fn]]$small_fraction else NULL,
       base_top = if (enough) base_info[[t$fn]]$top else NULL,
+      compiled_fraction = if (enough) round(rr$compiled / rr$on_stack, 3) else NULL,
       file = loc$file, line = loc$line,
       total_time_ms = round(total_ms, 2),
       time_profiler_ms = round(1000 * row$rprof_total_s, 2),
@@ -270,6 +290,7 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
     coverage = coverage,
     static_calls = Filter(length, lapply(analysis[fns], `[[`, "internal_calls")),
     captured = vapply(captured, function(cp) length(cp$args), 0L),
+    compiled = native,
     candidates = cands
   )
   write_json(result, bn_dir(path, "scan.json"))
@@ -339,7 +360,8 @@ lazy_argument_time <- function(ns, fns, analysis, edges) {
 }
 
 # Walk up from a hot function while a portable caller calls it in a loop.
-climb_to_target <- function(f, edges, timing, analysis, loop_ratio, max_depth = 5) {
+climb_to_target <- function(f, edges, timing, analysis, loop_ratio, max_depth = 5,
+                            closed = character()) {
   chain <- f
   cur <- f
   for (i in seq_len(max_depth)) {
@@ -348,6 +370,8 @@ climb_to_target <- function(f, edges, timing, analysis, loop_ratio, max_depth = 
     if (!nrow(e)) break
     e <- e[order(-e$n), , drop = FALSE]
     caller <- e$caller[1]
+    # compiled code calling back into R: the R function it calls stays the target
+    if (caller %in% closed) break
     caller_calls <- timing$calls[timing$fn == caller]
     if (!length(caller_calls) || caller_calls == 0) break
     ratio <- e$n[1] / caller_calls
@@ -360,6 +384,17 @@ climb_to_target <- function(f, edges, timing, analysis, loop_ratio, max_depth = 
 }
 
 noise_samples <- 3L
+
+# What one counting hook cost, in seconds. The calibrated figure comes from a
+# shallow call; deeper stacks cost more, which the slowdown of the counting pass
+# over the profiled one shows. That difference of two timings is mostly noise on
+# a short run (and an overestimate erases the time of small functions), so it is
+# only used when it is large, and never beyond a few times the calibration.
+hook_overhead <- function(calibrated, slowdown_s, calls, min_signal_s = 0.5,
+                          max_factor = 4) {
+  if (calls <= 0 || slowdown_s < min_signal_s) return(calibrated)
+  min(max_factor * calibrated, max(calibrated, slowdown_s / calls))
+}
 
 # Caller -> callee call counts seen while the workload ran, for the briefs.
 # `caller_calls` lets a reader see how many times the callee runs per call of
@@ -403,7 +438,7 @@ base_like_functions <- function() {
 
 rprof_reducible <- function(file, fns, base_fns = base_like_functions()) {
   none <- data.frame(fn = character(), on_stack = integer(), own = integer(),
-                     base = integer(), stringsAsFactors = FALSE)
+                     base = integer(), compiled = integer(), stringsAsFactors = FALSE)
   attr(none, "base_leaves") <- data.frame(fn = character(), leaf = character(), n = integer(), stringsAsFactors = FALSE)
   if (!file.exists(file) || file.info(file)$size == 0) return(none)
   lines <- readLines(file, warn = FALSE)
@@ -415,6 +450,10 @@ rprof_reducible <- function(file, fns, base_fns = base_like_functions()) {
   if (!length(toks)) return(none)
   leaf <- vapply(toks, `[`, "", 1)
   kind <- ifelse(leaf %in% fns, "own", ifelse(leaf %in% base_fns, "base", "other"))
+  # A foreign call made by package code is time already in compiled code: a port
+  # cannot remove it. (Base functions that use .Call themselves stay "base".)
+  caller <- vapply(toks, function(tk) if (length(tk) > 1L) tk[2L] else "", "")
+  kind[leaf %in% foreign_calls & caller %in% fns] <- "compiled"
   d <- unique(data.frame(id = rep(seq_along(toks), lengths(toks)), fn = unlist(toks),
                          stringsAsFactors = FALSE))
   d <- d[d$fn %in% fns, , drop = FALSE]
@@ -424,6 +463,7 @@ rprof_reducible <- function(file, fns, base_fns = base_like_functions()) {
   out$on_stack <- as.integer(table(d$fn)[out$fn])
   out$own <- count("own")
   out$base <- count("base")
+  out$compiled <- count("compiled")
   # Which base function took the time, per package function on the stack. A base
   # function that calls others (sd -> var -> is.data.frame) is one call from the
   # package's point of view, and that is the call the counting pass counts, so
@@ -581,6 +621,11 @@ print_scan <- function(result) {
                 else sprintf("together at most %.1fx end to end", result$ceiling_if_recommended)))
   } else {
     cat("\nNo candidate is recommended (nothing is both hot and portable).\n")
+  }
+  if (length(result$compiled)) {
+    cat(sprintf("\nAlready compiled (not candidates): %s\n",
+                paste(vapply(result$compiled, function(c) sprintf("%s %.1f%%", c$fn, 100 * c$share), ""),
+                      collapse = ", ")))
   }
   if (!is.null(result$coverage)) {
     cv <- result$coverage

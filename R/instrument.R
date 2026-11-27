@@ -135,6 +135,8 @@ new_counter <- function() {
   st$tick0 <- numeric() # `ticks` when each active call began, parallel to `stack`
   st$nested <- new.env(parent = emptyenv())  # hooked calls made inside `incl`
   st$edge_hooks <- new.env(parent = emptyenv())  # hooked calls inside `edge_time`
+  st$acts <- new.env(parent = emptyenv())        # timed activations behind `incl`
+  st$edge_acts <- new.env(parent = emptyenv())   # and behind `edge_time`
   # The hooks are injected and compiled once and switched on and off, so the
   # same compiled code serves the profiling pass (off) and the counting passes.
   st$on <- TRUE         # package functions record calls and time
@@ -224,10 +226,12 @@ new_counter <- function() {
     if (st$depth[[id]] == 0L) {
       st$incl[[id]] <- (st$incl[[id]] %||% 0) + el
       st$nested[[id]] <- (st$nested[[id]] %||% 0) + inside + 1
+      st$acts[[id]] <- (st$acts[[id]] %||% 0) + 1
       if (!identical(caller, id)) {
         key <- paste0(caller, "\r", id)
         st$edge_time[[key]] <- (st$edge_time[[key]] %||% 0) + el
         st$edge_hooks[[key]] <- (st$edge_hooks[[key]] %||% 0) + inside + 1
+        st$edge_acts[[key]] <- (st$edge_acts[[key]] %||% 0) + 1
       }
     }
     st$self[[id]] <- (st$self[[id]] %||% 0) + (el - ch)
@@ -285,7 +289,9 @@ counter_captured <- function(counter) {
   ids <- ls(counter$captured, all.names = TRUE)
   stats::setNames(lapply(ids, function(i) {
     cp <- counter$captured[[i]]
-    list(args = unique_args(c(cp$keep, cp$nested$results())), seen = cp$seen, too_big = cp$big)
+    args <- unique_args(c(cp$keep, cp$nested$results()))
+    list(args = args, seen = cp$seen, too_big = cp$big,
+         recursive = length(args) - length(unique_args(cp$keep)))
   }), ids)
 }
 
@@ -302,7 +308,7 @@ counter_table <- function(counter) {
   ids <- ls(counter$calls, all.names = TRUE)   # all.names: helpers named ".foo" count too
   if (!length(ids)) {
     return(data.frame(fn = character(), calls = numeric(), incl_s = numeric(),
-                      self_s = numeric(), hooks = numeric()))
+                      self_s = numeric(), hooks = numeric(), acts = numeric()))
   }
   data.frame(
     fn = ids,
@@ -310,6 +316,7 @@ counter_table <- function(counter) {
     incl_s = vapply(ids, function(i) counter$incl[[i]] %||% 0, numeric(1)),
     self_s = vapply(ids, function(i) counter$self[[i]] %||% 0, numeric(1)),
     hooks = vapply(ids, function(i) counter$nested[[i]] %||% 0, numeric(1)),
+    acts = vapply(ids, function(i) counter$acts[[i]] %||% 0, numeric(1)),
     row.names = NULL, stringsAsFactors = FALSE
   )
 }
@@ -318,7 +325,7 @@ counter_edges <- function(counter) {
   keys <- ls(counter$edges, all.names = TRUE)
   if (!length(keys)) {
     return(data.frame(caller = character(), callee = character(), n = numeric(), time_s = numeric(),
-                      hooks = numeric()))
+                      hooks = numeric(), acts = numeric()))
   }
   parts <- strsplit(keys, "\r", fixed = TRUE)
   data.frame(
@@ -327,18 +334,36 @@ counter_edges <- function(counter) {
     n = vapply(keys, function(k) counter$edges[[k]], numeric(1)),
     time_s = vapply(keys, function(k) counter$edge_time[[k]] %||% 0, numeric(1)),
     hooks = vapply(keys, function(k) counter$edge_hooks[[k]] %||% 0, numeric(1)),
+    acts = vapply(keys, function(k) counter$edge_acts[[k]] %||% 0, numeric(1)),
     row.names = NULL, stringsAsFactors = FALSE
   )
 }
 
 # Per-call cost of the counting hooks themselves, so it can be subtracted.
-calibrate_overhead <- function(n = 20000L) cached_in_session(paste0("overhead", n), calibrate_overhead_once(n))
+# `full` is what a hooked call adds to its caller; only `inner` of it falls
+# inside the hooked function's own timed interval.
+calibrate_overhead <- function(n = 20000L) {
+  cached_in_session(paste0("overhead", n), calibrate_overhead_once(n))
+}
 
 calibrate_overhead_once <- function(n) {
-  plain <- function(x) x
+  plain <- compile_fn(function(x) x)
   counter <- new_counter()
-  hooked <- counting_version(plain, "calib", counter)
+  hooked <- compile_fn(counting_version(plain, "calib", counter))
   t_plain <- system.time(for (i in seq_len(n)) plain(i))[["elapsed"]]
   t_hook <- system.time(for (i in seq_len(n)) hooked(i))[["elapsed"]]
-  max(0, (t_hook - t_plain) / n)
+  full <- max(0, (t_hook - t_plain) / n)
+  list(full = full, inner = min(full, counter$incl[["calib"]] / n))
+}
+
+# Counted times with the cost of the hooks taken out. An inclusive time holds
+# the full cost of every hooked call made inside it, and the inner part of its
+# own hook; a self time holds the inner part of its own and, for each function
+# it called directly, what that hook adds around the callee's timed interval.
+remove_hook_time <- function(time_s, hooks, acts, full, inner) {
+  pmax(0, time_s - (hooks - acts) * full - acts * inner)
+}
+
+remove_hook_self_time <- function(self_s, calls, direct_calls, full, inner) {
+  pmax(0, self_s - calls * inner - direct_calls * (full - inner))
 }

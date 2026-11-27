@@ -76,6 +76,14 @@ Rscript -e 'bottleneck::bn_verify(".", "<fn>")'
 4. Repeat until `status` is `pass`. Don't weaken the comparison or edit
    recordings to make it pass.
 
+Once the fixed cases pass, `bn_verify` also compares the port with the original
+on made-up calls (recorded arguments changed at random). A `random` failure
+names a file with the smallest differing arguments: `readRDS(file)$args`. These
+are real differences even when the input looks odd, because the original
+returned a value for it. Never turn this off (`random = 0`) to get a pass; if
+a difference is acceptable, say so to the user. For a port that walks nested
+data, also run a second seed: `bn_verify(".", "<fn>", seed = 2)`.
+
 ## 4. Measure
 
 ```sh

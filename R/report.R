@@ -13,6 +13,9 @@ bn_report <- function(path = ".", workload = NULL, end_to_end = TRUE, reps = 3) 
   path <- normalizePath(path, mustWork = TRUE)
   cands_dir <- bn_dir(path, "candidates")
   fns <- if (dir.exists(cands_dir)) list.files(cands_dir) else character()
+  # Folders left behind (recordings only, or emptied by hand) are not ports.
+  fns <- Filter(function(fn) any(file.exists(file.path(candidate_dir(path, fn),
+    c("TASK.md", "verify.json", "bench.json")))), fns)
   pkg <- pkg_name(path)
 
   rows <- lapply(fns, function(fn) {
@@ -44,7 +47,9 @@ bn_report <- function(path = ".", workload = NULL, end_to_end = TRUE, reps = 3) 
     }
     before <- stats::median(time_it(TRUE))
     after <- stats::median(time_it(FALSE))
-    e2e <- list(workload = describe_workload(wl), before_s = before, after_s = after,
+    # the report is pasted into pull requests: no local paths for files in the package
+    shown <- sub(paste0(path, "/"), "", describe_workload(wl), fixed = TRUE)
+    e2e <- list(workload = shown, before_s = before, after_s = after,
                 speedup = round(before / after, 2))
     write_json(e2e, bn_dir(path, "end_to_end.json"))
   }

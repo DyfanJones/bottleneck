@@ -4,7 +4,16 @@
 \alias{bn_verify}
 \title{Verify a port against recorded calls}
 \usage{
-bn_verify(path = ".", fn, tolerance = 1e-09, max_failures = 5, fresh = TRUE)
+bn_verify(
+  path = ".",
+  fn,
+  tolerance = 1e-09,
+  max_failures = 5,
+  fresh = TRUE,
+  random = 20000,
+  seed = 1,
+  random_budget = 30
+)
 }
 \arguments{
 \item{path}{Path to the package source.}
@@ -18,6 +27,14 @@ bn_verify(path = ".", fn, tolerance = 1e-09, max_failures = 5, fresh = TRUE)
 \item{fresh}{Run in a fresh R process (recommended: compiled code is
 rebuilt and reloaded cleanly). Falls back to the current session if
 bottleneck isn't installed.}
+
+\item{random}{How many random cases to try (0 turns the comparison off).
+It stops early after \code{random_budget} seconds or 25 differing cases.}
+
+\item{seed}{Seed for the random cases: the same seed and recordings give the
+same cases. Try other seeds for more coverage.}
+
+\item{random_budget}{Longest time to spend on random cases, in seconds.}
 }
 \value{
 The verify result (invisibly).
@@ -25,7 +42,10 @@ The verify result (invisibly).
 \description{
 Reloads the package (rebuilding compiled code), replays every recorded,
 edge and scaled case through the current \code{fn}, and compares with what the
-original R implementation returned. Writes \code{verify.json}, designed for a
+original R implementation returned. It then makes up further calls by
+changing recorded arguments at random (several changes at once, at any depth,
+attributes included) and compares the two on those, which finds mistakes that
+only show for unusual combinations. Writes \code{verify.json}, designed for a
 coding agent to act on: each failure gives the case, a short description of
 the inputs, expected vs actual and a diff.
 }
@@ -37,4 +57,11 @@ Rules for "the same":
 and values must be equal within \code{tolerance} with attributes checked,
 \item a different number of warnings is reported as a note, not a failure.
 }
+
+Random cases are judged more loosely, because made-up input is often
+nonsense: only calls where the original \strong{returned a value} can fail, and
+not when a whole argument is a kind of value no recorded call passed there (a
+string for a number, say). The other differences become notes. Differing calls
+are shrunk and saved in \verb{candidates/<fn>/random/}. The comparison is skipped
+when the original is random or does file, network or other side effects.
 }

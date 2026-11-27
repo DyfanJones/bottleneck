@@ -129,6 +129,22 @@ value_names <- function(expr) {
   unique(out)
 }
 
+# R's ways of calling into compiled code.
+foreign_calls <- c(".Call", ".External", ".External2", ".Fortran", ".C")
+
+# A function that does nothing but call compiled code (what Rcpp, cpp11, savvy,
+# extendr and hand-written registrations generate). Arguments may be coerced on
+# the way in. There is no R code in it to port.
+is_binding <- function(f, pkg_fns = character()) {
+  b <- body(f)
+  while (is.call(b) && length(b) == 2L &&
+         (identical(b[[1]], as.name("{")) || identical(b[[1]], as.name("invisible")))) {
+    b <- b[[2]]
+  }
+  is.call(b) && is.name(b[[1]]) && as.character(b[[1]]) %in% foreign_calls &&
+    !any(call_heads(b) %in% pkg_fns)
+}
+
 # Static profile for one function: its own blockers and what it calls.
 analyse_function <- function(f, name, pkg_fns) {
   heads <- unique(c(call_heads(body(f)), call_heads(formals(f))))

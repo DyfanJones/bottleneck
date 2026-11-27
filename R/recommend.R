@@ -83,7 +83,7 @@ add_recommendations <- function(cands, edges) {
   }
   for (i in order(-key)) {
     c <- cands[[i]]
-    if (c$status %in% c("verified", "merged", "in_progress") && c$portability > 0) {
+    if (c$status %in% c("verified", "merged", "in_progress")) {
       rec[i] <- "done"; reason[i] <- paste0("already ported (", c$status, ")"); next
     }
     why <- eligible_reason(c)
@@ -124,7 +124,8 @@ add_recommendations <- function(cands, edges) {
     }
     # optimistic: what a port could remove. Known heavy base R calls (eigen,
     # a big sort) stay, so a function made only of those has nothing to gain.
-    g <- adj * (if (has_cb || !is.na(small)) reach else 1)
+    native <- c$compiled_fraction %||% 0
+    g <- adj * (if (has_cb || !is.na(small)) reach else 1 - native)
     low <- adj * (if (is.na(own)) 0 else own)                   # own code only
     reducible[i] <- g; reducible_low[i] <- low
     base_note <- if (!is.na(base) && base >= 0.3 && !is.na(small)) {
@@ -138,6 +139,9 @@ add_recommendations <- function(cands, edges) {
     } else if (!is.na(base) && base >= 0.6) {
       sprintf(" (%.0f%% of its time is inside base R functions: the gain depends on whether those calls are small and many, which a port removes, or large, which it does not)", 100 * base)
     } else ""
+    if (native >= 0.3) {
+      base_note <- paste0(base_note, sprintf(" (%.0f%% of its time is already in compiled code)", 100 * native))
+    }
     if (g >= port_share) {
       rec[i] <- "port"; reason[i] <- sprintf("%.0f%% of the workload%s", 100 * g, base_note)
       selected <- c(selected, c$fn)
@@ -211,6 +215,13 @@ write_scan_md <- function(path, result) {
              "",
              "Next step: write a workload that calls the package the way people really use it, with realistic input sizes, in `.bottleneck/workload.R` (`bn_workload()` writes a starting point from the package's examples), then run `bn_scan()` again."),
       "")
+  }
+  if (length(result$compiled)) {
+    lines <- c(lines, "## Already compiled", "",
+      "These only call compiled code, so there is nothing to port. Compiled is not the same as fast: if one matters, look at its source.", "",
+      "| function | time | share | calls |", "|---|---|---|---|",
+      vapply(result$compiled, function(c) sprintf("| `%s` | %s | %.1f%% | %.0f |", c$fn,
+        fmt_time(c$total_time_ms / 1000), 100 * c$share, c$calls), ""), "")
   }
   lines <- c(lines, coverage_lines(result$coverage))
   lines <- c(lines, "## How these numbers are calculated", "",

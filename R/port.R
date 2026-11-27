@@ -35,6 +35,12 @@ bn_port <- function(path = ".", fn = NULL, backend = NULL, workload = NULL,
     return(port_recommended(path, rb$backend, workload, n_fixture, scaffold, n, confirm))
   }
   cdir <- candidate_dir(path, fn)
+  loaded <- load_pkg(path)
+  if (exists(fn, envir = loaded, inherits = FALSE) && is.function(loaded[[fn]]) &&
+      !exists(orig_name(fn), envir = loaded, inherits = FALSE) &&
+      is_binding(loaded[[fn]], ns_functions(loaded))) {
+    stop("'", fn, "' only calls compiled code, so there is no R function to port.", call. = FALSE)
+  }
   if (!file.exists(file.path(cdir, "signature.json"))) {
     bn_record(path, fn, workload = workload)
   }

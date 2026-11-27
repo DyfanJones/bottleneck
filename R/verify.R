@@ -2,7 +2,10 @@
 #'
 #' Reloads the package (rebuilding compiled code), replays every recorded,
 #' edge and scaled case through the current `fn`, and compares with what the
-#' original R implementation returned. Writes `verify.json`, designed for a
+#' original R implementation returned. It then makes up further calls by
+#' changing recorded arguments at random (several changes at once, at any depth,
+#' attributes included) and compares the two on those, which finds mistakes that
+#' only show for unusual combinations. Writes `verify.json`, designed for a
 #' coding agent to act on: each failure gives the case, a short description of
 #' the inputs, expected vs actual and a diff.
 #'
@@ -12,16 +15,28 @@
 #'   and values must be equal within `tolerance` with attributes checked,
 #' * a different number of warnings is reported as a note, not a failure.
 #'
+#' Random cases are judged more loosely, because made-up input is often
+#' nonsense: only calls where the original **returned a value** can fail, and
+#' not when a whole argument is a kind of value no recorded call passed there (a
+#' string for a number, say). The other differences become notes. Differing calls
+#' are shrunk and saved in `candidates/<fn>/random/`. The comparison is skipped
+#' when the original is random or does file, network or other side effects.
+#'
 #' @inheritParams bn_record
 #' @param tolerance Numeric tolerance passed to [all.equal()].
 #' @param max_failures How many failures to describe in full.
+#' @param random How many random cases to try (0 turns the comparison off).
+#'   It stops early after `random_budget` seconds or 25 differing cases.
+#' @param seed Seed for the random cases: the same seed and recordings give the
+#'   same cases. Try other seeds for more coverage.
+#' @param random_budget Longest time to spend on random cases, in seconds.
 #' @param fresh Run in a fresh R process (recommended: compiled code is
 #'   rebuilt and reloaded cleanly). Falls back to the current session if
 #'   bottleneck isn't installed.
 #' @return The verify result (invisibly).
 #' @export
 bn_verify <- function(path = ".", fn, tolerance = 1e-9, max_failures = 5,
-                      fresh = TRUE) {
+                      fresh = TRUE, random = 20000, seed = 1, random_budget = 30) {
   path <- normalizePath(path, mustWork = TRUE)
   if (!dir.exists(file.path(candidate_dir(path, fn), "calls"))) {
     stop("No recordings for '", fn, "'. Run bn_record() or bn_port() first.", call. = FALSE)
@@ -30,7 +45,9 @@ bn_verify <- function(path = ".", fn, tolerance = 1e-9, max_failures = 5,
     progress <- tempfile("bn-progress-")
     tryCatch(
       run_fresh("verify_impl", list(path = path, fn = fn, tolerance = tolerance,
-                                    max_failures = max_failures, progress = progress)),
+                                    max_failures = max_failures, progress = progress,
+                                    random = random, seed = seed,
+                                    random_budget = random_budget)),
       error = function(e) {
         # Exit status >= 128 means the process was killed by a signal
         # (segfault, abort); anything else is an ordinary R error.
@@ -41,13 +58,15 @@ bn_verify <- function(path = ".", fn, tolerance = 1e-9, max_failures = 5,
         }
       })
   } else {
-    verify_impl(path, fn, tolerance, max_failures)
+    verify_impl(path, fn, tolerance, max_failures, random = random, seed = seed,
+                random_budget = random_budget)
   }
   print_verify(res)
   invisible(res)
 }
 
-verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress = NULL) {
+verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress = NULL,
+                        random = 20000, seed = 1, random_budget = 30) {
   ns <- load_pkg(path)
   cdir <- candidate_dir(path, fn)
   f <- ns[[fn]]
@@ -94,6 +113,21 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
       }
     }
   }
+  total <- length(cases)
+  # Only worth it once the fixed cases pass: those failures are simpler to fix.
+  if (ported && random > 0) {
+    if (n_fail > 0) {
+      notes <- c(notes, "random comparison not run: fix the failures above first")
+    } else {
+      r <- random_compare(path, ns, fn, f, tolerance, random, seed, random_budget, progress)
+      counts$random <- list(total = r$compared, passed = r$compared - r$differed)
+      total <- total + r$compared
+      n_fail <- n_fail + r$differed
+      failures <- c(failures, utils::head(r$failures, max_failures - length(failures)))
+      notes <- c(r$note, notes)
+    }
+  }
+
   if (length(advisory)) {
     notes <- c(notes, sprintf("advisory (not a failure): %d wrong-type input(s) accepted by the original but not by the port, e.g. %s",
                               length(advisory), advisory[1]))
@@ -111,7 +145,7 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
   res <- list(
     fn = fn, status = status, ported = ported,
     created = format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"),
-    total = length(cases), passed = length(cases) - n_fail, failed = n_fail,
+    total = total, passed = total - n_fail, failed = n_fail, seed = seed,
     by_kind = counts, evidence = evidence,
     failures = failures,
     notes = utils::head(unique(notes), 20)
@@ -152,7 +186,7 @@ crash_result <- function(path, fn, progress, why) {
 # the tool should say so instead of printing PASS.
 evidence_rating <- function(counts) {
   n <- function(k) counts[[k]]$total %||% 0L
-  rec <- n("recorded"); edge <- n("edge"); scale <- n("scale")
+  rec <- n("recorded"); edge <- n("edge"); scale <- n("scale"); random <- n("random")
   reasons <- character()
   if (rec < 5) reasons <- c(reasons, sprintf("only %d recorded call(s); record a workload that calls it with more varied inputs", rec))
   if (edge < 5) reasons <- c(reasons, sprintf("only %d derived edge case(s)", edge))
@@ -160,7 +194,8 @@ evidence_rating <- function(counts) {
   level <- if (rec < 5 || edge < 5) "weak"
            else if (rec >= 20 && edge >= 20 && scale >= 1) "strong"
            else "ok"
-  list(level = level, recorded = rec, edge = edge, scale = scale, reasons = reasons)
+  list(level = level, recorded = rec, edge = edge, scale = scale, random = random,
+       reasons = reasons)
 }
 
 compare_outcome <- function(expected, actual, tolerance) {
@@ -214,11 +249,13 @@ print_verify <- function(res) {
               toupper(res$status), res$passed, res$total))
   for (f in res$failures) {
     cat(sprintf("  %s [%s]: %s\n", f$case, f$kind, f$reason))
+    if (identical(f$kind, "crash") && length(f$label) && nzchar(f$label)) cat("     ", f$label, "\n")
+    if (!is.null(f$file)) cat(sprintf("      smallest differing arguments: %s\n", f$file))
   }
   ev <- res$evidence
   if (!is.null(ev)) {
-    cat(sprintf("  evidence: %s (%d recorded, %d edge, %d scaled)\n", ev$level,
-                ev$recorded, ev$edge, ev$scale))
+    cat(sprintf("  evidence: %s (%d recorded, %d edge, %d scaled, %d random)\n", ev$level,
+                ev$recorded, ev$edge, ev$scale, ev$random %||% 0L))
     if (identical(ev$level, "weak") && identical(res$status, "pass")) {
       cat("  WEAK: passing is not strong evidence of equivalence.\n")
       for (r in ev$reasons) cat("    -", r, "\n")

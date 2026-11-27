@@ -54,9 +54,13 @@ bn_record <- function(path = ".", fn, workload = NULL, max_calls = 500,
   from_scan <- if (use_scan) captured_calls(path, fn, original, wl) else NULL
   if (!is.null(from_scan)) {
     arg_sets <- utils::head(from_scan$args, max_calls)
-    msg("using %d calls captured by the scan on %s (%d seen); the workload is not run again",
-        length(arg_sets), from_scan$created, from_scan$seen)
-    rec <- list(seen = function() from_scan$seen)
+    msg("using the calls captured by the scan on %s; the workload is not run again",
+        from_scan$created)
+    # recursive calls come last, so a lower max_calls cuts them first
+    outer <- length(from_scan$args) - (from_scan$recursive %||% 0L)
+    kept_recursive <- max(0L, length(arg_sets) - outer)
+    rec <- list(seen = function() from_scan$seen,
+                recursive = function() kept_recursive)
   } else {
   rec <- new_recorder(max_calls)
   hooked <- inject(original, as.call(list(rec$capture, quote(environment()))),
@@ -73,7 +77,7 @@ bn_record <- function(path = ".", fn, workload = NULL, max_calls = 500,
     stop(sprintf("The workload never called '%s'. Add a .bottleneck/workload.R that does.",
                  fn), call. = FALSE)
   }
-  msg("recorded %d distinct calls to %s (%d seen)", length(arg_sets), fn, rec$seen())
+  msg("%s", recorded_summary(fn, length(arg_sets), rec$seen(), rec$recursive()))
 
   cdir <- candidate_dir(path, fn)
   for (sub in c("calls", "edge", "scale")) {
@@ -104,6 +108,7 @@ bn_record <- function(path = ".", fn, workload = NULL, max_calls = 500,
   sig <- infer_signature(original, recorded)
   sig$fn <- fn
   sig$calls_seen <- rec$seen()
+  sig$calls_recursive <- rec$recursive()
   sig$cases <- list(recorded = length(recorded), edge = length(edge),
                     scale = length(scaled))
   sig$nondeterministic <- nondet
@@ -151,7 +156,17 @@ new_recorder <- function(max_calls) {
   }
   list(capture = st$capture, leave = st$leave,
        results = function() unique_args(c(st$keep, nested$results())),
-       seen = function() st$seen)
+       seen = function() st$seen,
+       recursive = function() length(unique_args(c(st$keep, nested$results()))) -
+         length(unique_args(st$keep)))
+}
+
+# "kept" counts every recorded call; "seen" only counts distinct calls from
+# outside, since the function's calls to itself are sampled by shape.
+recorded_summary <- function(fn, kept, seen, recursive) {
+  if (!recursive) return(sprintf("recorded %d distinct calls to %s (%d seen)", kept, fn, seen))
+  sprintf("recorded %d calls to %s: %d from outside (of %d distinct seen) and %d it made to itself, one per shape of input",
+          kept, fn, kept - recursive, seen, recursive)
 }
 
 # Calls a recursive function makes to itself see far more varied inputs than the
@@ -580,6 +595,7 @@ save_captured <- function(path, captured, wl, originals) {
     cp <- captured[[fn]]
     if (!length(cp$args) || is.null(originals[[fn]])) next
     saveRDS(list(fn = fn, args = cp$args, seen = cp$seen, too_big = cp$too_big,
+                 recursive = cp$recursive %||% 0L,
                  created = format(Sys.time(), "%Y-%m-%d %H:%M"),
                  fn_hash = fn_source_hash(originals[[fn]]), workload = workload_id(wl)),
             file.path(d, paste0(safe_name(fn), ".rds")))
