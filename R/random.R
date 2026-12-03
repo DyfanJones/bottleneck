@@ -120,6 +120,8 @@ random_change <- function(x, pool) {
     ops <- c(ops, if (length(x)) c("drop", "repeat", "unname", "rename"), "append", "empty")
   } else if (is.atomic(x) && !is.null(x) && is.null(dim(x)) && !is.object(x)) {
     ops <- c(ops, "empty", "append", if (length(x)) c("first", "na", "retype", "repeat"))
+    # counts and positions break at their limits: as likely as all the rest
+    if (is.numeric(x) && length(x)) ops <- c(ops, rep("number", length(ops)))
   }
   op <- pick(ops)
   if (op == "atom") {
@@ -128,6 +130,7 @@ random_change <- function(x, pool) {
   }
   if (op == "pool") return(pick(pool$values))
   if (op == "pool_attrs") return(with_attrs_of(pick(pool$values), x))
+  if (op == "number") return(random_number(x))
   cl <- oldClass(x)
   y <- x
   oldClass(y) <- NULL
@@ -155,6 +158,19 @@ random_change <- function(x, pool) {
     retype = with_attrs_of(if (is.character(y)) suppressWarnings(as.numeric(y)) else as.character(y), y))
   oldClass(y) <- cl
   y
+}
+
+# One element of a numeric vector moved to or past a boundary, keeping the type
+# (compiled code takes different paths for integers and doubles). Large values
+# stay modest: a count of a billion would only test the memory limit.
+random_number <- function(x) {
+  i <- sample.int(length(x), 1L)
+  v <- x[[i]]
+  near <- if (is.finite(v) && abs(v) < 1e6) c(v + 1, v - 1, -v, min(abs(v) * 100, 1e4))
+  new <- pick(as.list(c(0, 1, -1, 2, 10, 1000, near)))
+  if (is.integer(x)) new <- as.integer(new)
+  x[i] <- new
+  x
 }
 
 # Subsetting drops every attribute but names: put the others back.
@@ -257,6 +273,9 @@ random_args <- function(bases, pool) {
   args
 }
 
+# An independent copy of a call's arguments (see run_capture()).
+fresh_copy <- function(args) unserialize(serialize(args, NULL))
+
 # Run the original with a time limit; NULL when the case can't be judged (too
 # slow, or runaway recursion, which says nothing about the port).
 run_original <- function(f, args) {
@@ -325,6 +344,37 @@ shrink_args <- function(args, differs, max_tries = 400L, time_budget = 5) {
   args
 }
 
+# Does the function, or anything it calls in the package, make a foreign call?
+# Compiled code can change things bottleneck can't see (files, shared memory).
+calls_compiled_code <- function(analysis, fn) {
+  seen <- character(); todo <- fn
+  while (length(todo)) {
+    f <- todo[[1]]; todo <- todo[-1]
+    if (f %in% seen || is.null(analysis[[f]])) next
+    seen <- c(seen, f)
+    if (isTRUE(analysis[[f]]$uses_foreign)) return(TRUE)
+    todo <- c(todo, analysis[[f]]$internal_calls)
+  }
+  FALSE
+}
+
+# Does the function, or anything it calls in the package, make a foreign call?
+# Compiled code can change things bottleneck can't see (files, shared memory).
+calls_compiled_code <- function(originals, fn) {
+  fns <- ns_functions(originals)
+  fns <- fns[!grepl("^\\..+_r$", fns)]
+  analysis <- analyse_all(originals, fns)
+  seen <- character(); todo <- fn
+  while (length(todo)) {
+    f <- todo[[1]]; todo <- todo[-1]
+    if (f %in% seen || is.null(analysis[[f]])) next
+    seen <- c(seen, f)
+    if (isTRUE(analysis[[f]]$uses_foreign)) return(TRUE)
+    todo <- c(todo, analysis[[f]]$internal_calls)
+  }
+  FALSE
+}
+
 # Why random comparison must not run for this function, or NULL when it may.
 random_skip_reason <- function(path, originals, fn) {
   sig_file <- file.path(candidate_dir(path, fn), "signature.json")
@@ -334,7 +384,8 @@ random_skip_reason <- function(path, originals, fn) {
   fns <- ns_functions(originals)
   fns <- fns[!grepl("^\\..+_r$", fns)]
   if (!fn %in% fns) return(NULL)
-  blockers <- analyse_all(originals, fns)[[fn]]$all_blockers
+  analysis <- analyse_all(originals, fns)
+  blockers <- analysis[[fn]]$all_blockers
   unsafe <- Filter(function(b) {
     b$category %in% c("io", "side_effect", "network", "nondeterministic") ||
       grepl("^(eval|evalq|eval\\.parent)( |$)", b$reason)   # data run as code
@@ -345,6 +396,27 @@ random_skip_reason <- function(path, originals, fn) {
                    unsafe[[1]]$reason))
   }
   NULL
+}
+
+found_max <- 200L
+
+# Calls on which a port differed once. They are tied to the original's source:
+# editing it makes the stored results stale.
+save_found <- function(cdir, original, args, expected) {
+  if (is.null(expected)) return(invisible())
+  d <- file.path(cdir, "found")
+  bn_ensure_dir(d)
+  id <- paste0("found-", substr(digest::digest(args), 1L, 12L))
+  file <- file.path(d, paste0(id, ".rds"))
+  if (file.exists(file) || length(list.files(d)) >= found_max) return(invisible())
+  saveRDS(list(id = id, kind = "found", label = "differed in an earlier run", args = args,
+               expected = expected, fn_hash = fn_source_hash(original)), file)
+}
+
+found_cases <- function(cdir, original) {
+  if (is.null(original)) return(list())
+  hash <- fn_source_hash(original)
+  Filter(function(c) identical(c$fn_hash, hash), load_cases(file.path(cdir, "found")))
 }
 
 # Compare the port `f` with the original on `n` made-up calls (fewer if
@@ -361,6 +433,7 @@ random_compare <- function(path, ns, fn, f, tolerance, n, seed, time_budget = 30
   why <- random_skip_reason(path, originals, fn)
   if (!is.null(why)) return(none(why))
   original <- get(fn, envir = originals)
+  original_kept <- get(orig_name(fn), envir = ns)
   recorded <- load_cases(file.path(cdir, "calls"))
   arg_sets <- lapply(recorded, `[[`, "args")
   arg_sets <- arg_sets[lengths(arg_sets) > 0]
@@ -431,6 +504,10 @@ random_compare <- function(path, ns, fn, f, tolerance, n, seed, time_budget = 30
     if (is.null(e) || !is.null(e$error) || foreign_argument(args, kinds_seen)) return(FALSE)
     !compare_outcome(e, run_capture(f, args), tolerance)$ok
   }
+  # Every difference is kept and replayed by later runs, whatever their seed.
+  for (d in differing[-seq_len(min(5L, length(differing)))]) {
+    save_found(cdir, original_kept, d$args, run_original(original, d$args))
+  }
   failures <- lapply(seq_along(utils::head(differing, 5L)), function(k) {
     d <- differing[[k]]
     args <- tryCatch(shrink_args(d$args, differs), error = function(e) d$args)
@@ -440,6 +517,7 @@ random_compare <- function(path, ns, fn, f, tolerance, n, seed, time_budget = 30
     case <- list(id = id, kind = "random", label = sprintf("random case %d, seed %d", d$i, as.integer(seed)),
                  args = args, expected = expected)
     saveRDS(case, file.path(rdir, paste0(id, ".rds")))
+    save_found(cdir, original_kept, args, expected)
     actual <- run_capture(f, args)
     cmp <- compare_outcome(expected, actual, tolerance)
     list(case = id, kind = "random", label = case$label, reason = cmp$reason,
@@ -448,6 +526,10 @@ random_compare <- function(path, ns, fn, f, tolerance, n, seed, time_budget = 30
          file = sub(paste0(path, "/"), "", file.path(rdir, paste0(id, ".rds")), fixed = TRUE))
   })
   note <- c(
+    if (calls_compiled_code(originals, fn)) {
+      paste("random cases ran compiled code, whose effects outside its arguments (files, shared memory) bottleneck",
+            "cannot see: if it has any, use random = 0")
+    },
     if (lenient) sprintf("advisory: %d random case(s) where the original failed and the port did not, e.g. original error: %s",
                          lenient, lenient_example),
     if (wrong_type) sprintf("advisory: %d random case(s) differ on an argument of a kind no recorded call passed, e.g. %s",

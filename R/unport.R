@@ -130,12 +130,15 @@ bn_unport <- function(path = ".", fn, force = FALSE) {
   regenerate_bindings(path, pkg, b, ops)
 
   # What bn_port() added around the function.
-  for (f in c(file.path(path, "tests", "testthat", paste0("test-bottleneck-", fn, ".R")),
-              file.path(path, "tests", "testthat", "fixtures", "bottleneck", paste0(fn, ".rds")))) {
+  tt <- file.path(path, "inst", "tinytest")
+  th <- file.path(path, "tests", "testthat")
+  for (f in c(file.path(th, paste0("test-bottleneck-", fn, ".R")),
+              file.path(th, "fixtures", "bottleneck", paste0(fn, ".rds")),
+              file.path(tt, paste0("test_bottleneck_", safe_name(fn), ".R")),
+              file.path(tt, "bottleneck", paste0(fn, ".rds")))) {
     if (file.exists(f)) { unlink(f); say(sub(paste0(path, "/"), "", f, fixed = TRUE), "removed") }
   }
-  fx <- file.path(path, "tests", "testthat", "fixtures", "bottleneck")
-  if (dir.exists(fx) && !length(list.files(fx, all.files = TRUE, no.. = TRUE))) unlink(fx, recursive = TRUE)
+  remove_created_dirs(path, fn)
 
   cdir <- candidate_dir(path, fn)
   for (f in c("verify.json", "bench.json")) {
@@ -151,6 +154,20 @@ bn_unport <- function(path = ".", fn, force = FALSE) {
   crate <- Filter(function(o) identical(o$kind, "crate"), ops)
   if (length(crate)) msg("the Rust crate in src/rust/ stays (bottleneck created it, but it may now hold other code)")
   invisible(unique(changed))
+}
+
+# Remove the folders ports created, deepest first, once nothing is in them.
+# Folders another port created are that port's to remove, or this one's if it
+# is the last to leave them empty.
+remove_created_dirs <- function(path, fn) {
+  files <- Sys.glob(file.path(path, ".bottleneck", "candidates", "*", "created_dirs.txt"))
+  dirs <- unique(c(unlist(lapply(files, readLines)),
+                   "tests/testthat/fixtures/bottleneck", "inst/tinytest/bottleneck"))
+  for (d in dirs[order(-nchar(dirs))]) {
+    full <- file.path(path, d)
+    if (dir.exists(full) && !length(list.files(full, all.files = TRUE, no.. = TRUE))) unlink(full, recursive = TRUE)
+  }
+  unlink(file.path(candidate_dir(path, fn), "created_dirs.txt"))
 }
 
 # Put the original function back: remove the wrapper and the comment above the

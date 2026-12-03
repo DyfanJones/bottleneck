@@ -49,7 +49,8 @@ bn_report <- function(path = ".", workload = NULL, end_to_end = TRUE, reps = 3) 
     after <- stats::median(time_it(FALSE))
     # the report is pasted into pull requests: no local paths for files in the package
     shown <- sub(paste0(path, "/"), "", describe_workload(wl), fixed = TRUE)
-    e2e <- list(workload = shown, before_s = before, after_s = after,
+    ported <- vapply(Filter(function(r) isTRUE(r$verify$ported), rows), `[[`, "", "fn")
+    e2e <- list(workload = shown, ports = I(ported), before_s = before, after_s = after,
                 speedup = round(before / after, 2))
     write_json(e2e, bn_dir(path, "end_to_end.json"))
   }
@@ -68,10 +69,11 @@ bn_report <- function(path = ".", workload = NULL, end_to_end = TRUE, reps = 3) 
     "## Ports", "",
     "| function | status | verified | median speedup | tiny inputs | largest input: old -> new | memory: old -> new | verdict |",
     "|---|---|---|---|---|---|---|---|",
-    vapply(rows, report_row, ""),
+    vapply(rows, report_row, "", path = path),
     ""
   )
-  vd <- lapply(rows, function(r) if (r$status == "abandoned") NULL else c(r$fn, unlist(port_verdict(r$verify, r$bench))))
+  vd <- lapply(rows, function(r) if (r$status == "abandoned") NULL
+               else c(r$fn, unlist(port_verdict(r$verify, r$bench, end_to_end_gain(path, r$fn, r$bench)))))
   vd <- Filter(function(x) !is.null(x) && x[2] != "not ready", vd)
   if (length(vd)) {
     lines <- c(lines, "## Verdicts", "",
@@ -84,7 +86,7 @@ bn_report <- function(path = ".", workload = NULL, end_to_end = TRUE, reps = 3) 
                vapply(abandoned, function(r) sprintf("- `%s`: %s", r$fn, r$reason %||% "no reason given"), ""), "")
   }
   lines <- c(lines,
-    "Equivalence with the R originals is also checked by the generated `tests/testthat/test-bottleneck-*.R` tests.")
+    "Equivalence with the R originals is also checked by the generated bottleneck tests in the package's test folder.")
 
   out <- bn_dir(path, "report.md")
   writeLines(unlist(lines), out)
@@ -92,13 +94,14 @@ bn_report <- function(path = ".", workload = NULL, end_to_end = TRUE, reps = 3) 
   invisible(out)
 }
 
-report_row <- function(r) {
+report_row <- function(r, path) {
+  verdict <- function(v, b) port_verdict(v, b, end_to_end_gain(path, r$fn, b))$verdict
   v <- r$verify
   verified <- if (is.null(v)) "not run" else sprintf("%s (%d/%d, evidence: %s)", v$status, v$passed,
                                                     v$total, v$evidence$level %||% "unknown")
   b <- r$bench
   if (is.null(b) || !length(b$cases)) {
-    return(sprintf("| `%s` | %s | %s | - | - | - | - | %s |", r$fn, r$status, verified, port_verdict(v, b)$verdict))
+    return(sprintf("| `%s` | %s | %s | - | - | - | - | %s |", r$fn, r$status, verified, verdict(v, b)))
   }
   cs <- b$cases
   # the case that takes longest in the original is the "largest input"
@@ -108,5 +111,5 @@ report_row <- function(r) {
     sprintf("%sx%s", b$small_call_speedup, if (!is.null(b$small_call_warning)) " (!)" else "")
   sprintf("| `%s` | %s | %s | %sx | %s | %s: %s -> %s | %s -> %s | %s |", r$fn, r$status, verified,
           b$median_speedup, tiny, last$input, fmt_time(last$old_median_s), fmt_time(last$new_median_s),
-          mem(last$old_mem_bytes), mem(last$new_mem_bytes), port_verdict(v, b)$verdict)
+          mem(last$old_mem_bytes), mem(last$new_mem_bytes), verdict(v, b))
 }

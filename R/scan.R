@@ -53,10 +53,15 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   reach <- reachable_functions(path, wl, fns, analysis)
   originals <- stats::setNames(lapply(fns, function(n) get(n, envir = ns)), fns)
   counter <- new_counter()
+  on.exit(release_counter(counter), add = TRUE)
   counter$on <- FALSE
+  # A function compiled by hand hides its foreign calls from the profiler, so
+  # the time inside compiled code would be counted as the function's own R code.
+  # Those few are left as they are.
+  foreign <- Filter(function(n) isTRUE(analysis[[n]]$uses_foreign), fns)
   repl <- lapply(fns, function(n) {
     f <- counting_version(get(n, envir = ns), n, counter)
-    if (n %in% reach) compile_fn(f) else f
+    if (n %in% reach && !n %in% foreign) compile_fn(f) else f
   })
   names(repl) <- fns
   restore_hooks <- replace_functions(ns, repl)
@@ -70,13 +75,6 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   wl_errors <- run_workload(path, ns, wl)
   utils::Rprof(NULL)
   total_s <- hires_time() - t_start
-  prof <- read_rprof(prof_file, fns)
-  samples <- rprof_samples(prof_file, fns)
-  reducible <- rprof_reducible(prof_file, fns)
-  # base R functions worth counting in pass 3: the ones that were innermost
-  bl <- attr(reducible, "base_leaves")
-  watch <- if (NROW(bl)) names(utils::head(sort(tapply(bl$n, bl$leaf, sum), decreasing = TRUE), 40)) else character()
-
   # Pass 2: call counting, hooks on.
   counter$on <- TRUE
   t_count <- hires_time()
@@ -85,6 +83,16 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   t_count <- hires_time() - t_count
   counts <- counter_table(counter)
   edges <- counter_edges(counter)
+
+  # The profiler names functions without their package: drop the frames that
+  # belong to another package's function of the same name.
+  if (ok) own_frames(prof_file, pkg, shared_names(pkg, fns), fns, edges)
+  prof <- read_rprof(prof_file, fns)
+  samples <- rprof_samples(prof_file, fns)
+  reducible <- rprof_reducible(prof_file, fns)
+  # base R functions worth counting in pass 3: the ones that were innermost
+  bl <- attr(reducible, "base_leaves")
+  watch <- if (NROW(bl)) names(utils::head(sort(tapply(bl$n, bl$leaf, sum), decreasing = TRUE), 40)) else character()
 
   cost <- calibrate_overhead()
   overhead <- hook_overhead(cost$full, if (ok) t_count - total_s else 0, sum(counts$calls))
@@ -186,8 +194,10 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   # like block a port; S3 classes with methods for what the function does to
   # them lower its portability (see data_eligibility.R).
   for (f in names(captured)) {
-    if (is.null(analysis[[f]]) || !length(captured[[f]]$args)) next
-    d <- tryCatch(data_blockers(f, captured[[f]]$args, analysis, ns), error = function(e) NULL)
+    # oversized calls first: only so many are surveyed
+    seen_args <- c(captured[[f]]$inspect, captured[[f]]$args)
+    if (is.null(analysis[[f]]) || !length(seen_args)) next
+    d <- tryCatch(data_blockers(f, seen_args, analysis, ns), error = function(e) NULL)
     if (is.null(d)) next
     analysis[[f]]$all_blockers <- c(analysis[[f]]$all_blockers, d$blockers)
     analysis[[f]]$data_notes <- d$notes
@@ -272,6 +282,7 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   wl_file <- if (identical(wl$type, "script")) wl$file else NULL
   result <- list(
     package = pkg,
+    compiled_time_share = compiled_time_share(prof_file, fns),
     created = format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"),
     workload = describe_workload(wl),
     workload_hash = if (!is.null(wl_file) && file.exists(wl_file)) unname(tools::md5sum(wl_file)) else NULL,
@@ -282,7 +293,8 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
     call_edges = edge_table(edges, timing),
     profiler_samples = samples$total,
     profiler_samples_in_package = samples$in_pkg,
-    warnings = I(workload_warnings(total_s, samples, cands, interval, wl_errors)),
+    warnings = I(workload_warnings(total_s, samples, cands, interval, wl_errors,
+                                   called = if (ok) sum(counts$calls) else NA)),
     workload_errors = I(wl_errors),
     provisional = provisional,
     recommended = I(recs$selected),
@@ -391,8 +403,8 @@ noise_samples <- 3L
 # a short run (and an overestimate erases the time of small functions), so it is
 # only used when it is large, and never beyond a few times the calibration.
 hook_overhead <- function(calibrated, slowdown_s, calls, min_signal_s = 0.5,
-                          max_factor = 4) {
-  if (calls <= 0 || slowdown_s < min_signal_s) return(calibrated)
+                          max_factor = 4, min_calls = 20000) {
+  if (calls < min_calls || slowdown_s < min_signal_s) return(calibrated)
   min(max_factor * calibrated, max(calibrated, slowdown_s / calls))
 }
 
@@ -406,6 +418,70 @@ edge_table <- function(edges, timing, max_rows = 3000L) {
   edges$caller_calls <- timing$calls[match(edges$caller, timing$fn)]
   edges <- edges[order(-edges$n), , drop = FALSE]
   utils::head(edges, max_rows)
+}
+
+# The package's function names that other loaded packages also use.
+shared_names <- function(pkg, fns) {
+  others <- setdiff(loadedNamespaces(), pkg)
+  intersect(fns, unlist(lapply(others, function(p) ls(asNamespace(p), all.names = TRUE))))
+}
+
+# Rewrite a profile so that only the package's own frames carry its function
+# names. A frame written "other::name" is not ours. A name other packages use
+# too counts only where the counting pass saw that function called with the same
+# nearest package function below it on the stack (the hooks sit in this
+# package's functions only, so they cannot see anyone else's).
+own_frames <- function(file, pkg, shared, fns, edges) {
+  if (!file.exists(file) || file.info(file)$size == 0) return(invisible())
+  lines <- readLines(file, warn = FALSE)
+  seen_calls <- paste(edges$caller, edges$callee, sep = "\r")
+  counted <- unique(edges$callee)
+  fix <- function(line) {
+    m <- gregexpr('"[^"]+"', line)
+    tok <- regmatches(line, m)[[1]]
+    if (!length(tok)) return(line)
+    full <- substr(tok, 2L, nchar(tok) - 1L)
+    name <- sub("^.*:::?", "", full)
+    ours <- name %in% fns
+    if (!any(ours)) return(line)
+    qualified <- grepl("::", full, fixed = TRUE)
+    foreign <- ours & qualified & sub(":::?.*$", "", full) != pkg
+    parent <- "<workload>"
+    for (i in rev(which(ours & !foreign))) {   # outermost first
+      if (name[i] %in% shared && !qualified[i] &&
+          !paste(parent, name[i], sep = "\r") %in% seen_calls) {
+        foreign[i] <- TRUE
+      } else if (name[i] %in% counted) {
+        parent <- name[i]
+      }
+    }
+    if (any(foreign)) {
+      tok[foreign] <- sprintf('"foreign:%s"', name[foreign])
+      regmatches(line, m) <- list(tok)
+    }
+    line
+  }
+  body <- !startsWith(lines, "sample.interval") & !startsWith(lines, "#") & nzchar(lines)
+  distinct <- unique(lines[body])   # stacks repeat a lot
+  lines[body] <- vapply(distinct, fix, "", USE.NAMES = FALSE)[match(lines[body], distinct)]
+  writeLines(lines, file)
+  invisible()
+}
+
+# The share of all samples spent inside compiled code the package itself calls.
+compiled_time_share <- function(file, fns) {
+  if (!file.exists(file) || file.info(file)$size == 0) return(0)
+  lines <- readLines(file, warn = FALSE)
+  lines <- lines[nzchar(lines) & !startsWith(lines, "sample.interval") & !startsWith(lines, "#")]
+  if (!length(lines)) return(0)
+  clean <- function(x) sub("^.*:::?", "", gsub('"', "", x))
+  inside <- vapply(regmatches(lines, gregexpr('"[^"]+"', lines)), function(tok) {
+    tok <- clean(tok)
+    # innermost first: some frame is a foreign call made by a package function
+    at <- which(tok %in% foreign_calls)
+    any(at < length(tok) & tok[pmin(at + 1L, length(tok))] %in% fns)
+  }, logical(1))
+  round(mean(inside), 4)
 }
 
 # Number of profiler samples, and how many had package code on the stack.
@@ -530,8 +606,13 @@ base_call_summary <- function(reducible, base_calls, interval, small_us = small_
 }
 
 # Plain-language warnings when the workload can't support a trustworthy ranking.
-workload_warnings <- function(total_s, samples, cands, interval, errors = character()) {
+workload_warnings <- function(total_s, samples, cands, interval, errors = character(),
+                              called = NA) {
   w <- character()
+  if (isTRUE(called == 0)) {
+    w <- c(w, paste("The workload called no function of this package, so nothing was measured. Check that it runs",
+                    "the code under development (a script that loads the installed package does not)."))
+  }
   if (length(errors)) {
     w <- c(w, sprintf("%d part(s) of the workload hit errors and were cut short, so less code was profiled (missing optional packages are the usual cause). First: %s",
                       length(errors), errors[1]))
@@ -601,6 +682,7 @@ print_scan <- function(result) {
               result$package, result$total_time_s, result$hook_overhead_us))
   if (!length(cands)) {
     cat("No hot functions found.\n")
+    for (l in nothing_to_port(result)) cat(l, "\n")
     for (w in result$warnings) cat("WARNING:", w, "\n")
     return(invisible())
   }
@@ -620,7 +702,8 @@ print_scan <- function(result) {
                 if (is.na(result$ceiling_if_recommended)) "combined share implausibly large: they probably overlap, port the first and re-scan"
                 else sprintf("together at most %.1fx end to end", result$ceiling_if_recommended)))
   } else {
-    cat("\nNo candidate is recommended (nothing is both hot and portable).\n")
+    cat("\nNo candidate is recommended.\n")
+    for (l in nothing_to_port(result)) cat(l, "\n")
   }
   if (length(result$compiled)) {
     cat(sprintf("\nAlready compiled (not candidates): %s\n",
@@ -637,7 +720,20 @@ print_scan <- function(result) {
   invisible()
 }
 
+# Recordings can be large and hold whatever the workload passed around: they
+# stay out of git without touching the package's own .gitignore.
+ensure_recordings_ignored <- function(path) {
+  d <- bn_dir(path)
+  f <- file.path(d, ".gitignore")
+  if (!dir.exists(d) || file.exists(f)) return(invisible())
+  writeLines(c("# Written by bottleneck: recorded calls and scan data.",
+               "captured/", "history/", "candidates/*/calls/", "candidates/*/edge/",
+               "candidates/*/scale/", "candidates/*/random/", "candidates/*/found/"), f)
+  invisible()
+}
+
 ensure_buildignore <- function(path, extra = character()) {
+  ensure_recordings_ignored(path)
   f <- file.path(path, ".Rbuildignore")
   lines <- c("^\\.bottleneck$", extra)
   cur <- if (file.exists(f)) readLines(f, warn = FALSE) else character()

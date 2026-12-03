@@ -76,6 +76,11 @@ Rscript -e 'bottleneck::bn_verify(".", "<fn>")'
 4. Repeat until `status` is `pass`. Don't weaken the comparison or edit
    recordings to make it pass.
 
+A status of `inconclusive` means the original failed on every recorded call,
+so nothing shows a port is right. Record calls where the function works on its
+own, or leave it in R. Differences found by random calls are kept in `found/`
+and replayed on every later run.
+
 Once the fixed cases pass, `bn_verify` also compares the port with the original
 on made-up calls (recorded arguments changed at random). A `random` failure
 names a file with the smallest differing arguments: `readRDS(file)$args`. These
@@ -105,7 +110,8 @@ Rscript -e 'bottleneck::bn_status(".", "<fn>", "abandoned", reason = "...")'
 
 ## 5. Finish
 
-Run `devtools::test()` (the generated `test-bottleneck-<fn>.R` must pass),
+Run the package's tests (the generated `test-bottleneck-<fn>.R`, or
+`inst/tinytest/test_bottleneck_<fn>.R` for tinytest packages, must pass),
 then:
 
 ```sh

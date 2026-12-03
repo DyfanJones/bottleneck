@@ -175,6 +175,36 @@ add_recommendations <- function(cands, edges) {
        selected = selected, overlap_suspected = implausible)
 }
 
+# Why nothing is recommended, from what the scan measured. A better workload is
+# only suggested when this one is too thin to judge.
+nothing_to_port <- function(result) {
+  cands <- result$candidates
+  pct <- function(x) sprintf("%.0f%%", 100 * x)
+  native <- result$compiled_time_share %||% 0
+  blocked <- Filter(function(c) (c$portability %||% 0) <= 0, cands)
+  portable <- Filter(function(c) (c$portability %||% 0) > 0 && !identical(c$recommendation, "done"), cands)
+  largest <- function(set) set[[which.max(vapply(set, function(c) c$share %||% 0, 0))]]
+  out <- "Nothing qualifies for porting."
+  if (native >= 0.2) {
+    out <- c(out, sprintf("- %s of the run is inside compiled code the package already calls: porting R cannot speed that up. To make it faster, look at that source.",
+                          pct(native)))
+  }
+  if (length(blocked)) {
+    b <- largest(blocked)
+    out <- c(out, sprintf("- %d hot function(s) can't be ported; the largest is `%s` (%s of the run, %s).",
+                          length(blocked), b$fn, pct(b$share), b$reason %||% "blocked"))
+  }
+  if (length(portable)) {
+    p <- largest(portable)
+    out <- c(out, sprintf("- The largest function that could be ported is `%s`: %.1f%% of the run (%s).",
+                          p$fn, 100 * p$share, p$reason %||% "not recommended"))
+  }
+  thin <- isTRUE(result$provisional)
+  c(out, "", if (thin) paste("The workload is too small to be sure (see warnings). Write one that calls the package the way people",
+                             "really use it, in `.bottleneck/workload.R` (`bn_workload()` writes a starting point), and scan again.")
+    else "The workload was large enough to judge. If it is not how the package is really used, change `.bottleneck/workload.R` and scan again.")
+}
+
 # A short, readable summary for the coding agent (and for people).
 write_scan_md <- function(path, result) {
   cands <- result$candidates
@@ -186,6 +216,9 @@ write_scan_md <- function(path, result) {
     "")
   if (length(result$warnings)) {
     lines <- c(lines, "## Warnings", "", paste0("- ", unlist(result$warnings)), "")
+  }
+  if (!length(cands)) {
+    lines <- c(lines, "## Recommendation", "", nothing_to_port(result), "")
   }
   if (length(cands)) {
     rows <- vapply(cands, function(c) {
@@ -211,9 +244,7 @@ write_scan_md <- function(path, result) {
         else sprintf("Together they cover about %.0f%% of the workload, so the most they can give end to end is about **%.1fx**, however fast the compiled code is.",
                 100 * (1 - 1 / result$ceiling_if_recommended), result$ceiling_if_recommended),
         "", "Port one at a time and check it with `bn_verify()` and `bn_bench()` before the next.")
-      else c("Nothing qualifies. Either the workload is too small to rank anything (see warnings) or nothing hot is both portable and mostly its own code.",
-             "",
-             "Next step: write a workload that calls the package the way people really use it, with realistic input sizes, in `.bottleneck/workload.R` (`bn_workload()` writes a starting point from the package's examples), then run `bn_scan()` again."),
+      else nothing_to_port(result),
       "")
   }
   if (length(result$compiled)) {

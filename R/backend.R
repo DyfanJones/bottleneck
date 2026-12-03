@@ -58,6 +58,7 @@ detect_backend <- function(path, desc = read.dcf(file.path(path, "DESCRIPTION"))
   if (has("cpp11")) return("cpp11")
 
   src <- file.path(path, "src")
-  if (dir.exists(src) && length(list.files(src, pattern = "\\.c$"))) return("c")
+  # C++ that uses neither Rcpp nor cpp11 is written against R's C API
+  if (dir.exists(src) && length(list.files(src, pattern = "\\.(c|cc|cpp)$"))) return("c")
   NULL
 }

@@ -184,6 +184,7 @@ analyse_function <- function(f, name, pkg_fns) {
     internal_calls = internal,
     external_calls = external,
     has_loops = any(heads %in% loop_heads),
+    uses_foreign = any(heads %in% foreign_calls),
     n_lines = length(src),
     recursive = name %in% heads,
     value_refs = setdiff(intersect(value_names(body(f)), pkg_fns), name)

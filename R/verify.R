@@ -13,13 +13,17 @@
 #' * if the original errored, the port must error (messages may differ),
 #' * otherwise the port must not error, `typeof()` and `class()` must match,
 #'   and values must be equal within `tolerance` with attributes checked,
-#' * a different number of warnings is reported as a note, not a failure.
+#' * a different number of warnings is reported as a note, not a failure,
+#' * if the original failed on every recorded call, the result is
+#'   `inconclusive` rather than `pass`.
 #'
 #' Random cases are judged more loosely, because made-up input is often
 #' nonsense: only calls where the original **returned a value** can fail, and
 #' not when a whole argument is a kind of value no recorded call passed there (a
 #' string for a number, say). The other differences become notes. Differing calls
-#' are shrunk and saved in `candidates/<fn>/random/`. The comparison is skipped
+#' are shrunk and saved in `candidates/<fn>/random/`, and kept in
+#' `candidates/<fn>/found/` to be replayed by every later run while the original
+#' is unchanged. The comparison is skipped
 #' when the original is random or does file, network or other side effects.
 #'
 #' @inheritParams bn_record
@@ -72,9 +76,15 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
   f <- ns[[fn]]
   ported <- exists(orig_name(fn), envir = ns, inherits = FALSE)
 
-  cases <- c(load_cases(file.path(cdir, "calls")),
+  recorded <- load_cases(file.path(cdir, "calls"))
+  # Calls on which the original itself returned something: without any, there is
+  # nothing a port could be shown to get right.
+  succeeded <- sum(vapply(recorded, function(c) is.null(c$expected$error), logical(1)))
+  original <- get0(orig_name(fn), envir = ns, inherits = FALSE)
+  cases <- c(recorded,
              load_cases(file.path(cdir, "edge")),
-             load_cases(file.path(cdir, "scale")))
+             load_cases(file.path(cdir, "scale")),
+             if (ported) found_cases(cdir, original))
 
   failures <- list()
   notes <- character()
@@ -140,8 +150,13 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
     notes <- c(notes, sprintf("not ported yet: no %s() found, so this compared the R original with itself", orig_name(fn)))
   }
 
-  evidence <- evidence_rating(counts)
-  status <- if (n_fail > 0) "fail" else if (!ported) "not_ported" else "pass"
+  evidence <- evidence_rating(counts, succeeded)
+  status <- if (n_fail > 0) "fail" else if (!ported) "not_ported"
+            else if (!succeeded) "inconclusive" else "pass"
+  if (status == "inconclusive") {
+    notes <- c(sprintf(paste0("the original failed on all %d recorded call(s), so a port that only errors would look the ",
+                              "same: record calls where %s() works on its own, or don't port it"), length(recorded), fn), notes)
+  }
   res <- list(
     fn = fn, status = status, ported = ported,
     created = format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"),
@@ -184,11 +199,12 @@ crash_result <- function(path, fn, progress, why) {
 
 # How much a pass is worth. A port that passes 1 case has proved little, and
 # the tool should say so instead of printing PASS.
-evidence_rating <- function(counts) {
+evidence_rating <- function(counts, succeeded = counts$recorded$total %||% 0L) {
   n <- function(k) counts[[k]]$total %||% 0L
-  rec <- n("recorded"); edge <- n("edge"); scale <- n("scale"); random <- n("random")
+  # only recorded calls the original completed say what a port should return
+  rec <- succeeded; edge <- n("edge"); scale <- n("scale"); random <- n("random")
   reasons <- character()
-  if (rec < 5) reasons <- c(reasons, sprintf("only %d recorded call(s); record a workload that calls it with more varied inputs", rec))
+  if (rec < 5) reasons <- c(reasons, sprintf("only %d recorded call(s) that the original completes; record a workload that calls it with more varied inputs", rec))
   if (edge < 5) reasons <- c(reasons, sprintf("only %d derived edge case(s)", edge))
   if (scale == 0) reasons <- c(reasons, "no scaled cases, so large-input behaviour is untested")
   level <- if (rec < 5 || edge < 5) "weak"

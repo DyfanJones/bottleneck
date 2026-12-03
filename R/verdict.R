@@ -8,13 +8,32 @@
 
 keep_speedup <- 1.5     # at least this much faster on large inputs to keep
 revert_below <- 1.1     # under this, the port is not worth its complexity
+keep_end_to_end <- 1.05 # the whole workload should gain at least this
 
-port_verdict <- function(verify, bench) {
+# What the port does for the whole workload: measured, when bn_report() timed
+# exactly this port, or else bounded by the share the function had in the scan.
+end_to_end_gain <- function(path, fn, bench) {
+  f <- bn_dir(path, "end_to_end.json")
+  if (file.exists(f)) {
+    e <- jsonlite::read_json(f, simplifyVector = TRUE)
+    if (identical(as.character(unlist(e$ports)), fn)) return(list(speedup = e$speedup, how = "measured"))
+  }
+  before <- file.path(candidate_dir(path, fn), "before.json")
+  if (!file.exists(before) || !isTRUE(bench$median_speedup > 0)) return(NULL)
+  share <- jsonlite::read_json(before)$share
+  list(speedup = 1 / (1 - min(0.99, share) * (1 - 1 / bench$median_speedup)), how = "estimated", share = share)
+}
+
+port_verdict <- function(verify, bench, whole = NULL) {
   if (is.null(verify)) {
     return(list(verdict = "not ready", reasons = "it has not been verified: run bn_verify()"))
   }
   if (identical(verify$status, "not_ported")) {
     return(list(verdict = "not ready", reasons = "nothing has been implemented yet"))
+  }
+  if (identical(verify$status, "inconclusive")) {
+    return(list(verdict = "not ready",
+                reasons = "verification is inconclusive: the original failed on every recorded call"))
   }
   if (!identical(verify$status, "pass")) {
     return(list(verdict = "not ready",
@@ -42,6 +61,12 @@ port_verdict <- function(verify, bench) {
     if (verdict == "keep") verdict <- "review"
     reasons <- c(reasons, "the evidence is weak (few recorded calls): a pass is not strong proof of equivalence")
   }
+  if (!is.null(whole) && isTRUE(whole$speedup < keep_end_to_end)) {
+    if (verdict == "keep") verdict <- "review"
+    reasons <- c(reasons, sprintf("the whole workload only runs %.2fx faster (%s%s): probably not worth the compiled code",
+                                  whole$speedup, whole$how,
+                                  if (!is.null(whole$share)) sprintf(", the function was %.1f%% of it", 100 * whole$share) else ""))
+  }
   if (!length(reasons)) reasons <- sprintf("%.2gx faster on large inputs, verified with %s evidence", big, level)
   list(verdict = verdict, reasons = reasons)
 }
@@ -64,7 +89,7 @@ bn_verdict <- function(path = ".", fn = NULL) {
     if (!file.exists(file.path(cdir, "scaffold.json"))) return(NULL)      # not ported (any more)
     v <- if (file.exists(file.path(cdir, "verify.json"))) read_json(file.path(cdir, "verify.json")) else NULL
     b <- if (file.exists(file.path(cdir, "bench.json"))) jsonlite::read_json(file.path(cdir, "bench.json")) else NULL
-    r <- port_verdict(v, b)
+    r <- port_verdict(v, b, end_to_end_gain(path, f, b))
     data.frame(fn = f, verdict = r$verdict, reasons = paste(r$reasons, collapse = "; "), stringsAsFactors = FALSE)
   })
   out <- do.call(rbind, Filter(Negate(is.null), rows))

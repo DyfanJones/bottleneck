@@ -93,6 +93,7 @@ test_that("a noisy slowdown does not inflate the hook cost", {
   overhead <- bottleneck:::hook_overhead
   expect_equal(overhead(3e-6, 0.06, 600), 3e-6)       # short run: noise
   expect_equal(overhead(3e-6, 2, 4e5), 5e-6)          # long run: believed
+  expect_equal(overhead(3e-6, 2, 5000), 3e-6)         # few calls: the slowdown is not theirs
   expect_equal(overhead(3e-6, 10, 1e5), 12e-6)        # but only so far
   expect_equal(overhead(3e-6, -1, 100), 3e-6)
 })

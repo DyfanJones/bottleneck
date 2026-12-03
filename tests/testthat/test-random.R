@@ -61,7 +61,8 @@ test_that("random cases find a nested difference and shrink it", {
   expect_true(file.exists(saved))
   case <- readRDS(saved)
   expect_lt(as.numeric(utils::object.size(case$args)), 5000)
-  # the same seed finds the same thing
+  # the same seed finds the same thing (without the cases kept from the first run)
+  unlink(file.path(path, ".bottleneck", "candidates", "walk", "found"), recursive = TRUE)
   again <- verify_walk(path, random = 1500)
   expect_equal(readRDS(file.path(path, again$failures[[1]]$file))$args, case$args)
 })
@@ -94,4 +95,35 @@ test_that("strings the code looks for are tried even if no recording has them", 
   words <- bottleneck:::source_words(env, "walk")
   expect_true(all(c("type", "map", "blob", "payload") %in% words))
   expect_false("no payload here" %in% words)
+})
+
+test_that("a difference found by one run fails the next, whatever its seed", {
+  skip_on_cran()
+  path <- map_fixture(port_body = keeps_null)
+  suppressMessages(bn_record(path, "walk", max_edge = 0))
+  expect_equal(verify_walk(path, random = 1500)$status, "fail")
+  again <- verify_walk(path, random = 0)
+  expect_equal(again$status, "fail")
+  expect_gt(again$by_kind$found$total, 0)
+  # editing the original makes what was stored stale
+  rfile <- file.path(path, "R", "walk.R")
+  writeLines(sub("paste0('<', node, '>')", "paste0('[', node, ']')", readLines(rfile), fixed = TRUE), rfile)
+  expect_null(verify_walk(path, random = 0)$by_kind$found)
+})
+
+test_that("code that changes its arguments in place does not corrupt the comparison", {
+  skip_on_cran()
+  path <- local_fixture()
+  writeLines(c(".bump_r <- function(e, by) { e$n <- e$n + by; e$n }",
+               "bump <- function(e, by) .bump_r(e, by)"), file.path(path, "R", "bump.R"))
+  dir.create(file.path(path, ".bottleneck"), showWarnings = FALSE)
+  writeLines(c("for (i in 1:30) { e <- new.env(); e$n <- i; bump(e, i %% 4) }"),
+             file.path(path, ".bottleneck", "workload.R"))
+  suppressMessages(bn_record(path, "bump"))
+  rfile <- file.path(path, "R", "bump.R")
+  writeLines(c(".bump_r <- function(e, by) { e$n <- e$n + by; e$n }",
+               "bump <- function(e, by) .bump_r(e, by)"), rfile)
+  capture.output(res <- bn_verify(path, "bump", fresh = FALSE, random = 400))
+  expect_equal(res$status, "pass")
+  expect_gt(res$by_kind$random$total, 20)
 })

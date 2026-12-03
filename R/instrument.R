@@ -120,8 +120,52 @@ isolated_originals <- function(ns) {
 # caller -> callee edge counts, so scan() can tell when a function is hot only
 # because a caller loops over it.
 
+# Counters in use, by key. Instrumented functions hold only a small switch that
+# looks its counter up here: a namespace is serialised by reference, so saving a
+# function the scan captured doesn't drag the counter (and everything captured so
+# far) along with it.
+counter_registry <- new.env(parent = emptyenv())
+
+# What is embedded in an instrumented body. A switch restored from disk, or one
+# whose counter was released, does nothing.
+hook_switch <- function(key) {
+  # a plain value: a forced argument still holds the caller's code, which would
+  # be saved along with the switch
+  key <- key
+  sw <- new.env(parent = emptyenv())
+  sw$on <- TRUE         # package functions record calls and time
+  sw$base_on <- TRUE    # base functions record calls
+  sw$enter <- function(id) {
+    st <- counter_registry[[key]]
+    if (!is.null(st)) st$enter(id, parent.frame(), sys.function(sys.parent()))
+    invisible()
+  }
+  sw$exit <- function(id) {
+    st <- counter_registry[[key]]
+    if (!is.null(st)) st$exit(id)
+    invisible()
+  }
+  sw$base_enter <- function(name) {
+    st <- counter_registry[[key]]
+    if (!is.null(st)) st$base_enter(name)
+    invisible()
+  }
+  # source references (kept when loaded from source) would be saved with them
+  for (name in c("enter", "exit", "base_enter")) sw[[name]] <- utils::removeSource(sw[[name]])
+  sw
+}
+
+release_counter <- function(counter) {
+  counter$on <- FALSE
+  suppressWarnings(rm(list = counter$key, envir = counter_registry))
+  invisible()
+}
+
 new_counter <- function() {
   st <- new.env(parent = emptyenv())
+  st$key <- basename(tempfile("counter-"))   # does not touch R's random numbers
+  st$sw <- hook_switch(st$key)
+  counter_registry[[st$key]] <- st
   st$calls <- new.env(parent = emptyenv())
   st$incl <- new.env(parent = emptyenv())
   st$self <- new.env(parent = emptyenv())
@@ -139,8 +183,13 @@ new_counter <- function() {
   st$edge_acts <- new.env(parent = emptyenv())   # and behind `edge_time`
   # The hooks are injected and compiled once and switched on and off, so the
   # same compiled code serves the profiling pass (off) and the counting passes.
-  st$on <- TRUE         # package functions record calls and time
-  st$base_on <- TRUE    # base functions record calls
+  for (flag in c("on", "base_on")) local({
+    name <- flag
+    makeActiveBinding(name, function(value) {
+      if (!missing(value)) assign(name, value, envir = st$sw)
+      get(name, envir = st$sw)
+    }, st)
+  })
   st$base <- new.env(parent = emptyenv())  # package function \r base function -> calls
 
   # Argument capture for chosen functions, done by the same hook (no second
@@ -153,16 +202,26 @@ new_counter <- function() {
     if (is.null(cp)) {
       cp <- new.env(parent = emptyenv())
       cp$keep <- list(); cp$hashes <- character(); cp$seen <- 0; cp$big <- 0; cp$bytes <- 0
+      cp$inspect <- list()
       cp$spent <- 0
       cp$nested <- new_nested_calls()
       st$captured[[id]] <- cp
     }
-    if (cp$seen + cp$big >= capture_seen_cap || cp$spent > capture_budget_s) return(invisible())
+    if (cp$seen + cp$big >= capture_seen_cap || cp$spent > capture_budget_s ||
+        cp$big >= capture_max_oversized && !cp$seen) {
+      return(invisible())
+    }
     t_start <- hires_time()
     on.exit(cp$spent <- cp$spent + (hires_time() - t_start), add = TRUE)
     args <- capture_args(env, f)
-    size <- as.numeric(utils::object.size(args))
-    if (size > capture_max_bytes) { cp$big <- cp$big + 1; return(invisible()) }
+    size <- captured_size(args)
+    if (size > capture_max_bytes) {
+      cp$big <- cp$big + 1
+      # not saved, but still looked at: what makes a value big (an environment,
+      # an object holding one) is often what makes the function impossible to port
+      if (length(cp$inspect) < capture_max_oversized) cp$inspect[[length(cp$inspect) + 1L]] <- args
+      return(invisible())
+    }
     h <- digest::digest(args)
     if (h %in% cp$hashes) return(invisible())
     cp$seen <- cp$seen + 1
@@ -186,7 +245,7 @@ new_counter <- function() {
     invisible()
   }
 
-  st$enter <- function(id) {
+  st$enter <- function(id, env, f) {
     n <- length(st$stack)
     caller <- if (n) st$stack[[n]] else "<workload>"
     key <- paste0(caller, "\r", id)
@@ -194,8 +253,6 @@ new_counter <- function() {
     st$calls[[id]] <- (st$calls[[id]] %||% 0) + 1
     st$depth[[id]] <- (st$depth[[id]] %||% 0L) + 1L
     if (length(st$capture_fns) && id %in% st$capture_fns) {
-      env <- parent.frame()
-      f <- sys.function(sys.parent())
       if (st$depth[[id]] == 1L) {
         st$capture_call(id, env, f)
       } else if (!is.null(cp <- st$captured[[id]])) {
@@ -241,7 +298,7 @@ new_counter <- function() {
   st
 }
 
-# `if (st$on) ...`, with the counter's environment embedded in the call so no
+# `if (sw$on) ...`, with the counter's switch embedded in the call so no
 # lookup is needed. When the switch is off the cost is one `$` on an environment.
 when_on <- function(counter, flag, call) {
   as.call(list(as.name("if"), as.call(list(as.name("$"), counter, as.name(flag))), call))
@@ -251,8 +308,9 @@ counting_version <- function(f, id, counter) {
   # No local variable: code that lists its own frame (as.list(environment()),
   # ls(), mget()) would see it, and the scan would record that as data. The start
   # time is kept on the counter's stack instead.
-  enter <- when_on(counter, "on", as.call(list(counter$enter, id)))
-  exit <- when_on(counter, "on", as.call(list(counter$exit, id)))
+  sw <- counter$sw
+  enter <- when_on(sw, "on", as.call(list(sw$enter, id)))
+  exit <- when_on(sw, "on", as.call(list(sw$exit, id)))
   inject(f, enter, exit)
 }
 
@@ -268,7 +326,8 @@ base_counting_env <- function(ns, names, counter) {
     if (exists(n, envir = ns, inherits = FALSE)) next
     f <- tryCatch(get(n, envir = ns, mode = "function"), error = function(e) NULL)
     if (is.null(f) || is.primitive(f)) next
-    wrapped <- tryCatch(compile_fn(inject(f, when_on(counter, "base_on", as.call(list(counter$base_enter, n))))),
+    sw <- counter$sw
+    wrapped <- tryCatch(compile_fn(inject(f, when_on(sw, "base_on", as.call(list(sw$base_enter, n))))),
                         error = function(e) NULL)
     if (!is.null(wrapped)) assign(n, wrapped, envir = env)
   }
@@ -280,6 +339,35 @@ base_counting_env <- function(ns, names, counter) {
 capture_max_calls <- 500L
 capture_max_bytes <- 1e6
 capture_total_bytes <- 20e6
+# A function whose calls keep being too big is given up on: measuring a value
+# that carries environments means serialising it. Until then they are inspected
+# (a function's first big calls need not be the ones that show what it takes).
+capture_max_oversized <- 25L
+
+# Does a value hold a function or an environment (a formula, a quosure, a
+# closure)? object.size() does not count what those carry.
+carries_environment <- function(x, max_nodes = 2000L) {
+  nodes <- 0L
+  visit <- function(v, depth) {
+    nodes <<- nodes + 1L
+    if (nodes > max_nodes || depth > 20L) return(TRUE)   # unknown: measure it
+    t <- typeof(v)
+    if (t == "closure" || t == "environment") return(TRUE)
+    for (a in attributes(v)) if (visit(a, depth + 1L)) return(TRUE)
+    if (t == "list") for (el in unclass(v)) if (visit(el, depth + 1L)) return(TRUE)
+    FALSE
+  }
+  visit(x, 0L)
+}
+
+# The bytes saving a value would take.
+captured_size <- function(x) {
+  size <- as.numeric(utils::object.size(x))
+  if (size <= capture_total_bytes && carries_environment(x)) {
+    size <- max(size, length(serialize(x, NULL)))
+  }
+  size
+}
 capture_seen_cap <- 5000L
 # Time one function's capturing may take in total (hashing every call of a
 # function called thousands of times costs more than the run itself).
@@ -290,7 +378,7 @@ counter_captured <- function(counter) {
   stats::setNames(lapply(ids, function(i) {
     cp <- counter$captured[[i]]
     args <- unique_args(c(cp$keep, cp$nested$results()))
-    list(args = args, seen = cp$seen, too_big = cp$big,
+    list(args = args, seen = cp$seen, too_big = cp$big, inspect = cp$inspect,
          recursive = length(args) - length(unique_args(cp$keep)))
   }), ids)
 }
@@ -349,6 +437,7 @@ calibrate_overhead <- function(n = 20000L) {
 calibrate_overhead_once <- function(n) {
   plain <- compile_fn(function(x) x)
   counter <- new_counter()
+  on.exit(release_counter(counter))
   hooked <- compile_fn(counting_version(plain, "calib", counter))
   t_plain <- system.time(for (i in seq_len(n)) plain(i))[["elapsed"]]
   t_hook <- system.time(for (i in seq_len(n)) hooked(i))[["elapsed"]]

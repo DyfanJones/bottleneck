@@ -88,6 +88,7 @@ bench_impl <- function(path, fn, n_recorded = 2, min_time = 0.5, n_small = 2) {
     fn = fn, created = format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"),
     r_version = R.version.string, cases = rows,
     median_speedup = med(rows[!is_small]),
+    flat_scaled = sum(vapply(cases, function(c) isTRUE(c$flat), logical(1))),
     small_call_speedup = small_speedup,
     small_call_warning = small_call_warning(small_speedup)
   )
@@ -137,5 +138,9 @@ print_bench <- function(res) {
                 if (identical(r$kind, "small")) "  (small input)" else ""))
   }
   if (!is.null(res$small_call_warning)) cat("  WARNING:", res$small_call_warning, "\n")
+  if (isTRUE(res$flat_scaled > 0)) {
+    cat(sprintf("  NOTE: %d scaled case(s) take the original no longer than smaller ones, so they don't show behaviour on large inputs.\n",
+                res$flat_scaled))
+  }
   invisible()
 }

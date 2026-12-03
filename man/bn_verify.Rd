@@ -55,13 +55,17 @@ Rules for "the same":
 \item if the original errored, the port must error (messages may differ),
 \item otherwise the port must not error, \code{typeof()} and \code{class()} must match,
 and values must be equal within \code{tolerance} with attributes checked,
-\item a different number of warnings is reported as a note, not a failure.
+\item a different number of warnings is reported as a note, not a failure,
+\item if the original failed on every recorded call, the result is
+\code{inconclusive} rather than \code{pass}.
 }
 
 Random cases are judged more loosely, because made-up input is often
 nonsense: only calls where the original \strong{returned a value} can fail, and
 not when a whole argument is a kind of value no recorded call passed there (a
 string for a number, say). The other differences become notes. Differing calls
-are shrunk and saved in \verb{candidates/<fn>/random/}. The comparison is skipped
+are shrunk and saved in \verb{candidates/<fn>/random/}, and kept in
+\verb{candidates/<fn>/found/} to be replayed by every later run while the original
+is unchanged. The comparison is skipped
 when the original is random or does file, network or other side effects.
 }

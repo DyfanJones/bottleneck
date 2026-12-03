@@ -42,6 +42,8 @@ bn_record <- function(path = ".", fn, workload = NULL, max_calls = 500,
   # Otherwise the first replays run interpreted (about 10x slower) until R's
   # JIT notices the function.
   original <- compile_fn(original)
+  bn_ensure_dir(bn_dir(path))
+  ensure_recordings_ignored(path)
 
   # Record the original R behaviour: functions that are already ported (or are
   # half-done stubs) must not change the expected values or break the workload.
@@ -60,7 +62,8 @@ bn_record <- function(path = ".", fn, workload = NULL, max_calls = 500,
     outer <- length(from_scan$args) - (from_scan$recursive %||% 0L)
     kept_recursive <- max(0L, length(arg_sets) - outer)
     rec <- list(seen = function() from_scan$seen,
-                recursive = function() kept_recursive)
+                recursive = function() kept_recursive,
+                skipped = function() from_scan$too_big %||% 0L)
   } else {
   rec <- new_recorder(max_calls)
   hooked <- inject(original, as.call(list(rec$capture, quote(environment()))),
@@ -72,12 +75,17 @@ bn_record <- function(path = ".", fn, workload = NULL, max_calls = 500,
            finally = restore())
 
   arg_sets <- rec$results()
+  if (!length(arg_sets) && rec$too_big()) {
+    stop(sprintf(paste0("The arguments of '%s' are too large to record: they carry functions or environments ",
+                        "holding more than %.0f MB. It is unlikely to be a good port target."),
+                 fn, capture_max_bytes / 1e6), call. = FALSE)
+  }
   }
   if (!length(arg_sets)) {
     stop(sprintf("The workload never called '%s'. Add a .bottleneck/workload.R that does.",
                  fn), call. = FALSE)
   }
-  msg("%s", recorded_summary(fn, length(arg_sets), rec$seen(), rec$recursive()))
+  msg("%s", recorded_summary(fn, length(arg_sets), rec$seen(), rec$recursive(), rec$skipped()))
 
   cdir <- candidate_dir(path, fn)
   for (sub in c("calls", "edge", "scale")) {
@@ -97,6 +105,11 @@ bn_record <- function(path = ".", fn, workload = NULL, max_calls = 500,
          args = arg_sets[[i]], expected = expected, time_s = hires_time() - t0)
   })
   nondet <- check_determinism(original, recorded)
+  if (all(vapply(recorded, function(c) !is.null(c$expected$error), logical(1)))) {
+    msg(paste0("WARNING: %s fails on every recorded call when replayed on its own (first error: %s). It probably ",
+               "depends on state at the time of the call, so bn_verify() cannot judge a port of it."),
+        fn, recorded[[1]]$expected$error$message)
+  }
 
   edge <- derive_edge_cases(recorded, original, max_edge)
   scaled <- derive_scaled_cases(recorded, original, scale_factors, max_elements)
@@ -104,6 +117,11 @@ bn_record <- function(path = ".", fn, workload = NULL, max_calls = 500,
   write_cases(recorded, file.path(cdir, "calls"), format)
   write_cases(edge, file.path(cdir, "edge"), format)
   write_cases(scaled, file.path(cdir, "scale"), format)
+  flat <- Filter(function(c) isTRUE(c$flat), scaled)
+  if (length(flat)) {
+    msg("NOTE: %d scaled case(s) take the original no longer than the call they came from (e.g. %s): timings on them say nothing about large inputs",
+        length(flat), flat[[1]]$label)
+  }
 
   sig <- infer_signature(original, recorded)
   sig$fn <- fn
@@ -125,6 +143,9 @@ new_recorder <- function(max_calls) {
   st$hashes <- character()
   st$seen <- 0
   st$depth <- 0L
+  st$too_big <- 0L
+  st$env_bytes <- 0    # saved size of the kept calls that carry environments
+  st$skipped <- 0L     # calls not kept because of their size
   nested <- new_nested_calls()
 
   st$capture <- function(env) {
@@ -133,9 +154,29 @@ new_recorder <- function(max_calls) {
       nested$add(env, sys.function(sys.parent()))
       return(invisible())
     }
+    # enough proof that this function's arguments are too big to record
+    if (st$too_big >= capture_max_oversized && !st$seen) {
+      st$skipped <- st$skipped + 1L
+      return(invisible())
+    }
     args <- capture_args(env, sys.function(sys.parent()))
+    # plain data is kept whatever its size (benchmarks want the big calls); what
+    # carries environments is held to the scan's limits, per call and in total
+    env_size <- if (carries_environment(args)) captured_size(args) else 0
+    if (env_size > capture_max_bytes) {
+      st$too_big <- st$too_big + 1L
+      st$skipped <- st$skipped + 1L
+      return(invisible())
+    }
     h <- digest::digest(args)
     if (h %in% st$hashes) return(invisible())
+    if (env_size > 0) {
+      if (st$env_bytes + env_size > capture_total_bytes) {
+        st$skipped <- st$skipped + 1L
+        return(invisible())
+      }
+      st$env_bytes <- st$env_bytes + env_size
+    }
     st$seen <- st$seen + 1
     n <- length(st$keep)
     if (n < max_calls) {
@@ -157,16 +198,23 @@ new_recorder <- function(max_calls) {
   list(capture = st$capture, leave = st$leave,
        results = function() unique_args(c(st$keep, nested$results())),
        seen = function() st$seen,
+       too_big = function() st$too_big,
+       skipped = function() st$skipped,
        recursive = function() length(unique_args(c(st$keep, nested$results()))) -
          length(unique_args(st$keep)))
 }
 
 # "kept" counts every recorded call; "seen" only counts distinct calls from
 # outside, since the function's calls to itself are sampled by shape.
-recorded_summary <- function(fn, kept, seen, recursive) {
-  if (!recursive) return(sprintf("recorded %d distinct calls to %s (%d seen)", kept, fn, seen))
-  sprintf("recorded %d calls to %s: %d from outside (of %d distinct seen) and %d it made to itself, one per shape of input",
-          kept, fn, kept - recursive, seen, recursive)
+recorded_summary <- function(fn, kept, seen, recursive, skipped = 0) {
+  out <- if (!recursive) sprintf("recorded %d distinct calls to %s (%d seen)", kept, fn, seen)
+  else sprintf("recorded %d calls to %s: %d from outside (of %d distinct seen) and %d it made to itself, one per shape of input",
+               kept, fn, kept - recursive, seen, recursive)
+  if (skipped > 0) {
+    out <- sprintf("%s. At least %.0f more call(s) were too large to record (they carry functions or environments)",
+                   out, skipped)
+  }
+  out
 }
 
 # Calls a recursive function makes to itself see far more varied inputs than the
@@ -184,7 +232,7 @@ new_nested_calls <- function() {
     args <- tryCatch(capture_args(env, f), error = function(e) NULL)
     if (is.null(args)) return(invisible())
     key <- digest::digest(lapply(args, value_shape))
-    if (is.null(keep[[key]]) && utils::object.size(args) <= capture_max_bytes) keep[[key]] <<- args
+    if (is.null(keep[[key]]) && captured_size(args) <= capture_max_bytes) keep[[key]] <<- args
     invisible()
   }
   list(add = add, results = function() unname(keep))
@@ -220,8 +268,11 @@ capture_args <- function(env, f) {
   out
 }
 
-# Run fn(args), capturing value, error and warnings.
-run_capture <- function(f, args) {
+# Run fn(args), capturing value, error and warnings. The call gets its own copy
+# of the arguments: code that changes them in place (compiled routines,
+# environments) must not change what is recorded, or what the next run sees.
+run_capture <- function(f, args, copy = TRUE) {
+  if (copy) args <- fresh_copy(args)
   warnings <- character()
   res <- tryCatch(
     withCallingHandlers(
@@ -330,6 +381,7 @@ edge_variants <- function(c) {
     if (is.numeric(x) && !is.object(x)) {
       for (v in c(0, -1)) {
         y <- x; y[] <- v
+        storage.mode(y) <- storage.mode(x)   # compiled code branches on the type
         add(with_arg(i, y), sprintf("%s set to %g", nm(i), v))
       }
     }
@@ -484,6 +536,26 @@ scale_value <- function(x, k, max_elements, depth = 2L) {
   x
 }
 
+# Scale the vectors of a call, and with them any single number that was the
+# length of one (`size = length(x)`): left behind, it keeps the work the same.
+scale_args <- function(args, k, max_elements) {
+  scaled <- lapply(args, scale_value, k = k, max_elements = max_elements)
+  grown <- which(vapply(seq_along(args), function(i) !identical(scaled[[i]], args[[i]]), logical(1)))
+  if (!length(grown)) return(scaled)
+  before <- vapply(args[grown], NROW, 0)
+  after <- vapply(scaled[grown], NROW, 0)
+  for (i in seq_along(args)) {
+    v <- args[[i]]
+    if (!is.numeric(v) || is.object(v) || length(v) != 1L || !is.null(dim(v)) || is.na(v)) next
+    hit <- match(v, before[before > 1])
+    if (is.na(hit)) next
+    new <- after[before > 1][[hit]]
+    storage.mode(new) <- storage.mode(v)
+    scaled[[i]][] <- new
+  }
+  scaled
+}
+
 # Longest a scaled case may be predicted to take the original (seconds).
 max_scaled_s <- 20
 
@@ -496,7 +568,7 @@ derive_scaled_cases <- function(recorded, f, factors, max_elements,
     for (k in sort(factors)) {
       # at least linear in the input: skip a factor that would take minutes
       if ((c$time_s %||% 0) * k > max_scaled_s) break
-      args <- lapply(c$args, scale_value, k = k, max_elements = max_elements)
+      args <- scale_args(c$args, k, max_elements)
       if (identical(args, c$args)) next
       t0 <- hires_time()
       exp <- run_capture(f, args)
@@ -506,7 +578,9 @@ derive_scaled_cases <- function(recorded, f, factors, max_elements,
       out[[length(out) + 1L]] <- list(
         id = sprintf("scale-%04d", length(out) + 1L), kind = "scale",
         label = sprintf("%s x%g", c$id, k), factor = k, base = c$id,
-        args = args, expected = exp, original_time_s = el
+        args = args, expected = exp, original_time_s = el,
+        # ten times the input in about the same time: the work didn't grow
+        flat = k >= 10 && el < 2 * max(c$time_s %||% 0, 2e-5)
       )
       if (el > time_budget) break
     }
