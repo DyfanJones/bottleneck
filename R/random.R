@@ -381,21 +381,24 @@ random_skip_reason <- function(path, originals, fn) {
   if (file.exists(sig_file) && isTRUE(read_json(sig_file)$nondeterministic)) {
     return("the original gives different results for the same input")
   }
-  fns <- ns_functions(originals)
+  unsafe_reason(originals, fn, c("io", "side_effect", "network", "nondeterministic"))
+}
+
+# Why `fn` must not be run on arguments nobody passed to it, or NULL when it may.
+# With a changed path or name it could overwrite or delete something real.
+unsafe_reason <- function(ns, fn, categories = c("io", "side_effect", "network")) {
+  fns <- ns_functions(ns)
   fns <- fns[!grepl("^\\..+_r$", fns)]
   if (!fn %in% fns) return(NULL)
-  analysis <- analyse_all(originals, fns)
-  blockers <- analysis[[fn]]$all_blockers
+  analysis <- analyse_all(ns, fns)
   unsafe <- Filter(function(b) {
-    b$category %in% c("io", "side_effect", "network", "nondeterministic") ||
+    b$category %in% categories ||
       grepl("^(eval|evalq|eval\\.parent)( |$)", b$reason)   # data run as code
-  }, blockers)
-  if (length(unsafe)) {
-    return(sprintf("made-up arguments must not reach code with %s (%s)",
-                   paste(unique(vapply(unsafe, `[[`, "", "category")), collapse = ", "),
-                   unsafe[[1]]$reason))
-  }
-  NULL
+  }, analysis[[fn]]$all_blockers)
+  if (!length(unsafe)) return(NULL)
+  sprintf("made-up arguments must not reach code with %s (%s)",
+          paste(unique(vapply(unsafe, `[[`, "", "category")), collapse = ", "),
+          unsafe[[1]]$reason)
 }
 
 found_max <- 200L

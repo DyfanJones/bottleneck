@@ -60,6 +60,11 @@ Then read `.bottleneck/CONTEXT.md` (package rules, layout, wrapper
 convention) and `.bottleneck/candidates/<fn>/TASK.md` (source, inferred
 signature, examples, edge cases).
 
+Before porting a function that touches files, the network or global state, tell
+the user: recording and verification run it. bottleneck derives no made-up cases
+when it can see the side effect in the R source, but cannot see inside compiled
+code.
+
 ## 3. Implement, verify, repeat
 
 1. Implement the body of the stub named in TASK.md. Don't touch the

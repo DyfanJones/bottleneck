@@ -8,13 +8,17 @@
 #   bottleneck bench  <fn> [--path .]
 #   bottleneck status <fn> <pending|in_progress|verified|merged|abandoned> [--reason "..."]
 #   bottleneck report [--path .]
+#   bottleneck verdict [<fn>] [--path .]
+#   bottleneck unport <fn> [--path .]
+#   bottleneck workload [--path .]
+#   bottleneck init   [--path .]
 #
 # Install on your PATH with:
 #   ln -s "$(Rscript -e 'cat(system.file("bin/bottleneck", package = "bottleneck"))')" ~/.local/bin/bottleneck
 
 args <- commandArgs(trailingOnly = TRUE)
 usage <- function() {
-  cat("usage: bottleneck <scan|record|port|verify|bench|status|report> [fn] [options]\n")
+  cat("usage: bottleneck <scan|record|port|verify|bench|status|report|verdict|unport|workload|init> [fn] [options]\n")
   quit(status = 1)
 }
 if (!length(args)) usage()
@@ -49,6 +53,10 @@ switch(cmd,
   bench = bn_bench(path, need_fn()),
   status = bn_status(path, need_fn(), pos[2], reason = opt$reason),
   report = bn_report(path, workload = opt$workload),
+  verdict = bn_verdict(path, if (length(pos)) pos[1]),
+  unport = bn_unport(path, need_fn()),
+  workload = bn_workload(path),
+  init = bn_init(path),
   usage()
 )
 invisible()

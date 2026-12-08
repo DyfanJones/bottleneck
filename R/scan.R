@@ -75,6 +75,8 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
   wl_errors <- run_workload(path, ns, wl)
   utils::Rprof(NULL)
   total_s <- hires_time() - t_start
+  # a session's first run also loads and byte-compiles code: no port removes that
+  total_s <- max(interval, total_s - interval * drop_cold_samples(prof_file))
   # Pass 2: call counting, hooks on.
   counter$on <- TRUE
   t_count <- hires_time()
@@ -203,7 +205,9 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
     # oversized calls first: only so many are surveyed
     seen_args <- c(captured[[f]]$inspect, captured[[f]]$args)
     if (is.null(analysis[[f]]) || !length(seen_args)) next
-    d <- tryCatch(data_blockers(f, seen_args, analysis, ns), error = function(e) NULL)
+    # the functions as written: the counting hooks themselves use `$`
+    d <- tryCatch(data_blockers(f, seen_args, analysis, list2env(originals, parent = ns)),
+                  error = function(e) NULL)
     if (is.null(d)) next
     analysis[[f]]$all_blockers <- c(analysis[[f]]$all_blockers, d$blockers)
     analysis[[f]]$data_notes <- d$notes
@@ -245,11 +249,17 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
     }
     rr <- reducible[reducible$fn == t$fn, , drop = FALSE]
     enough <- nrow(rr) && rr$on_stack >= noise_samples
+    # The applied function counts as removable unless it is the user's own.
+    calls_back <- any(vapply(a$all_blockers, function(b) identical(b$category, "callback"), NA))
+    loop_fun <- if (enough && !calls_back) rr$loop_fun else 0
+    small <- if (enough) base_info[[t$fn]]$small_fraction
+    if (!is.null(small)) small <- round(min(1, small + (rr$loop + loop_fun) / rr$on_stack), 3)
     list(
       fn = t$fn,
       own_fraction = if (enough) round(rr$own / rr$on_stack, 3) else NULL,
-      base_fraction = if (enough) round(rr$base / rr$on_stack, 3) else NULL,
-      base_small_fraction = if (enough) base_info[[t$fn]]$small_fraction else NULL,
+      base_fraction = if (enough) round((rr$base + loop_fun) / rr$on_stack, 3) else NULL,
+      base_small_fraction = small,
+      base_maybe_fraction = if (enough) base_info[[t$fn]]$maybe_fraction else NULL,
       base_top = if (enough) base_info[[t$fn]]$top else NULL,
       compiled_fraction = if (enough) round(rr$compiled / rr$on_stack, 3) else NULL,
       file = loc$file, line = loc$line,
@@ -518,9 +528,20 @@ base_like_functions <- function() {
   })
 }
 
+# Removes the profiler samples spent loading or byte-compiling code, and
+# returns how many there were.
+drop_cold_samples <- function(file) {
+  if (!file.exists(file) || file.info(file)$size == 0) return(0L)
+  lines <- readLines(file, warn = FALSE)
+  cold <- grepl('"lazyLoadDBfetch"|"loadNamespace"|tryCmpfun"|"cmpfun"', lines)
+  if (any(cold)) writeLines(lines[!cold], file)
+  sum(cold)
+}
+
 rprof_reducible <- function(file, fns, base_fns = base_like_functions()) {
   none <- data.frame(fn = character(), on_stack = integer(), own = integer(),
-                     base = integer(), compiled = integer(), stringsAsFactors = FALSE)
+                     base = integer(), compiled = integer(), loop = integer(), loop_fun = integer(),
+                     stringsAsFactors = FALSE)
   attr(none, "base_leaves") <- data.frame(fn = character(), leaf = character(), n = integer(), stringsAsFactors = FALSE)
   if (!file.exists(file) || file.info(file)$size == 0) return(none)
   lines <- readLines(file, warn = FALSE)
@@ -536,6 +557,16 @@ rprof_reducible <- function(file, fns, base_fns = base_like_functions()) {
   # cannot remove it. (Base functions that use .Call themselves stay "base".)
   caller <- vapply(toks, function(tk) if (length(tk) > 1L) tk[2L] else "", "")
   kind[leaf %in% foreign_calls & caller %in% fns] <- "compiled"
+  # Time spent in apply() and friends themselves, or in the body of the function
+  # they apply, is an R loop: a port removes it however long one apply() takes.
+  loop <- vapply(toks, function(tk) {
+    pp <- which(tk %in% fns)[1]
+    if (is.na(pp) || pp < 2L || !tk[pp - 1L] %in% loop_functions) return("")
+    if (tk[1] %in% loop_functions) return("loop")
+    if (tk[1] %in% c("FUN", "f", "<Anonymous>") && tk[2] %in% loop_functions) return("loop_fun")
+    ""
+  }, "")
+  kind[loop == "loop"] <- "base"
   d <- unique(data.frame(id = rep(seq_along(toks), lengths(toks)), fn = unlist(toks),
                          stringsAsFactors = FALSE))
   d <- d[d$fn %in% fns, , drop = FALSE]
@@ -546,18 +577,23 @@ rprof_reducible <- function(file, fns, base_fns = base_like_functions()) {
   out$own <- count("own")
   out$base <- count("base")
   out$compiled <- count("compiled")
+  tally <- function(k) as.integer(table(factor(d$fn[loop[d$id] == k], levels = out$fn)))
+  out$loop <- tally("loop")
+  out$loop_fun <- tally("loop_fun")
   # Which base function took the time, per package function on the stack. A base
   # function that calls others (sd -> var -> is.data.frame) is one call from the
   # package's point of view, and that is the call the counting pass counts, so
   # the sample is attributed to the base function the package code called, when
   # only base functions lie between it and the leaf.
   entry <- vapply(toks, function(tk) {
-    pp <- which(tk %in% fns)[1]
-    if (is.na(pp) || pp < 2L || !all(tk[seq_len(pp - 1L)] %in% base_fns)) return(tk[1])
-    tk[pp - 1L]
+    # the outermost of the base frames around the leaf: what was called by a
+    # package function, or by an unnamed function inside one
+    stop_at <- which(tk %in% fns | !tk %in% base_fns)[1]
+    if (is.na(stop_at) || stop_at < 2L || !any(tk %in% fns)) return(tk[1])
+    tk[stop_at - 1L]
   }, "")
   leaf <- ifelse(kind == "base", entry, leaf)
-  bi <- which(kind == "base")
+  bi <- which(kind == "base" & loop != "loop")
   leaves <- data.frame(fn = character(), leaf = character(), n = integer(), stringsAsFactors = FALSE)
   if (length(bi)) {
     m <- merge(d, data.frame(id = bi, leaf = leaf[bi], stringsAsFactors = FALSE), by = "id")
@@ -571,10 +607,17 @@ rprof_reducible <- function(file, fns, base_fns = base_like_functions()) {
   out
 }
 
+# R functions that loop over their input by calling another function.
+loop_functions <- c("apply", "lapply", "sapply", "vapply", "mapply", "Map", "tapply",
+                    "Reduce", "Filter", "Position", "Find")
+
 # Mean time per call at or below which a base R call is dominated by the
 # interpreter's own overhead (dispatch, argument matching) rather than real
 # work, so a compiled port removes it.
 small_call_us <- 50
+# Up to this, a base call may or may not be mostly overhead (median() of a short
+# window is about 50 us): not enough to recommend a port, enough to look.
+maybe_call_us <- 1000
 
 # Splits each function's base-R time into small calls (made many times, cheap
 # each: a port removes them) and heavy ones (real work that stays), using the
@@ -601,8 +644,10 @@ base_call_summary <- function(reducible, base_calls, interval, small_us = small_
     on_stack <- reducible$on_stack[reducible$fn == f]
     if (!length(on_stack) || on_stack == 0) next
     top <- utils::head(r, 3)
+    maybe <- !r$small & !is.na(r$mean_us) & r$mean_us <= maybe_call_us
     out[[f]] <- list(
       small_fraction = round(sum(r$n[r$small]) / on_stack, 3),
+      maybe_fraction = round(sum(r$n[maybe]) / on_stack, 3),
       top = lapply(seq_len(nrow(top)), function(i) list(
         fn = top$leaf[i], samples = top$n[i], calls = top$calls[i],
         mean_us = if (is.na(top$mean_us[i])) NULL else round(top$mean_us[i], 1),

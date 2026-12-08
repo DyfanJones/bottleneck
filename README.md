@@ -46,13 +46,19 @@ Everything lands in `.bottleneck/` (added to `.Rbuildignore`):
   time goes; then call counting injected into every package function, which
   catches fast functions called millions of times and records who calls them.
   The cost of the counting hook is measured and subtracted.
+  Samples spent loading or byte-compiling code in the first run are dropped,
+  since no port removes them.
 * **Port the caller, not the tiny function.** When a function is hot because
   a portable caller loops over it, the caller becomes the target, so R crosses
   into compiled code once instead of millions of times.
+* **Loops in `apply()` and friends count as removable**, however long one call
+  takes. Other base R calls count when they are short (under 50 us each); calls
+  of 50 us to 1 ms can make a function `consider`, not `port`.
 * **Static blockers.** Functions that use the network (curl, httr, httr2,
   sockets), file or console I/O, side effects (`<<-`, `options()`), randomness
   or time, non-standard evaluation, environments, or method dispatch get a
-  portability of 0, including when a helper they call does.
+  portability of 0, including when a helper they call does. A function passed to
+  `lapply()` and the like is checked like a direct call.
 * **The data itself.** The scan keeps the arguments of the functions it picks and
   looks at what they are made of. An environment (an R6 object), S4 object, external
   pointer or connection anywhere inside an argument gives a portability of 0, with the
@@ -105,7 +111,17 @@ is kept in `.bottleneck/candidates/<fn>/orig/`), the wrapper keeps the roxygen
 block and formals, argument types in the stub come from recorded
 calls, and the build is checked so the agent starts from code that compiles.
 DESCRIPTION edits are surgical, existing entries are left alone, and an
-existing stub is never overwritten, so it is safe to re-run.
+existing stub is never overwritten, so it is safe to re-run. If the package
+already has its own file named after the function, the stub is `bn_<fn>`.
+
+## Functions with side effects
+
+To derive edge, scaled and random cases, bottleneck runs the original with
+arguments nobody passed. It does not do that for a function it sees reading or
+writing files, using the network or changing state: only the calls the workload
+made are replayed, and the evidence is weaker. Cases run from a scratch folder.
+This is a check of the R source, not a sandbox: a write made from compiled code,
+or to an absolute path, is not stopped. Read the function before porting it.
 
 ## The port convention
 
@@ -114,7 +130,8 @@ same formals and calls the compiled code. There is no run-time switch back to R:
 to undo a port, use `bn_unport()`. The preserved original gives `bn_verify()` and
 `bn_bench()` a reference, and `bn_record()` and `bn_report()` swap it in
 temporarily to record behaviour and time the baseline. `bn_port()` also
-writes `tests/testthat/test-bottleneck-<fn>.R` and a fixture, so the two
+writes `tests/testthat/test-bottleneck-<fn>.R` and a fixture (or the tinytest
+or plain `tests/*.R` equivalent, whichever the package runs), so the two
 versions keep being compared in CI after bottleneck is gone.
 
 ## Using it with Claude Code
@@ -122,7 +139,7 @@ versions keep being compared in CI after bottleneck is gone.
 `inst/skill/SKILL.md` is a Claude Code skill describing the loop. Copy it to
 `.claude/skills/bottleneck/SKILL.md` in your package, or to
 `~/.claude/skills/bottleneck/`. There's also a CLI at `inst/bin/bottleneck`
-(`bottleneck scan`, `bottleneck verify <fn>`, ...); `bottleneck verify` exits
+(`bottleneck scan`, `bottleneck verify <fn>`, `bottleneck unport <fn>`, ...); `bottleneck verify` exits
 non-zero on failure, so it works in CI.
 
 `bn_verify()` and `bn_bench()` run in a fresh R process by default, so the
@@ -132,4 +149,4 @@ package's compiled code is rebuilt and reloaded cleanly after every change.
 
 Early prototype. Known gaps: S3 methods registered via `S3method()` aren't
 counted when called through dispatch; recording forces every supplied argument
-at entry; the savvy scaffold is untested (the savvy package isn't installed here); stubs use the widest type seen, so inputs like data frames and matrices arrive as plain `SEXP`/`Robj`; the Rust round trip test is opt-in (`BN_TEST_RUST=true`).
+at entry; the savvy and cpp11 backends have not been tried on a real package; stubs use the widest type seen, so inputs like data frames and matrices arrive as plain `SEXP`/`Robj`; the Rust round trip test is opt-in (`BN_TEST_RUST=true`).

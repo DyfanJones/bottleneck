@@ -112,8 +112,14 @@ add_recommendations <- function(cands, edges) {
     small <- c$base_small_fraction %||% NA_real_
     base_eff <- if (!is.na(small)) small else base
     reach <- if (is.na(own)) 1 else min(1, own + (if (is.na(base_eff)) 0 else base_eff))
-    if (has_cb && !is.na(own) && reach < callback_min_own) {
-      reason[i] <- sprintf("only %.0f%% of its time is its own or base code; the rest is the user-supplied function it calls", 100 * reach)
+    maybe <- c$base_maybe_fraction %||% 0
+    if (has_cb && !is.na(own) && reach + maybe < callback_min_own) {
+      # say where the rest is: in the user's function, or in heavy base R calls
+      theirs <- max(0, 1 - own - (if (is.na(base)) 0 else base))
+      heavy <- max(0, (if (is.na(base)) 0 else base) - (if (is.na(base_eff)) 0 else base_eff) - maybe)
+      reason[i] <- sprintf("only %.0f%% of its time is its own code or short base calls; %s", 100 * reach,
+                           if (heavy > theirs) sprintf("%.0f%% is in long or uncounted base R calls", 100 * heavy)
+                           else "the rest is the user-supplied function it calls")
       blocked[i] <- TRUE
       next
     }
@@ -127,7 +133,9 @@ add_recommendations <- function(cands, edges) {
     native <- c$compiled_fraction %||% 0
     g <- adj * (if (has_cb || !is.na(small)) reach else 1 - native)
     low <- adj * (if (is.na(own)) 0 else own)                   # own code only
-    reducible[i] <- g; reducible_low[i] <- low
+    # with the base calls that may or may not be overhead
+    g_high <- if (maybe > 0) adj * min(1, reach + maybe) else g
+    reducible[i] <- g_high; reducible_low[i] <- low
     base_note <- if (!is.na(base) && base >= 0.3 && !is.na(small)) {
       top <- c$base_top
       det <- if (length(top)) paste0(vapply(utils::head(Filter(function(t) isTRUE(t$calls > 0), top), 2), function(t)
@@ -147,6 +155,11 @@ add_recommendations <- function(cands, edges) {
       selected <- c(selected, c$fn)
     } else if (g >= consider_share) {
       rec[i] <- "consider"; reason[i] <- sprintf("%.1f%% of the workload: modest gain%s", 100 * g, base_note)
+    } else if (g_high >= consider_share) {
+      rec[i] <- "consider"
+      reason[i] <- sprintf(paste0("up to %.0f%% of the workload: %.0f%% of its time is in base R calls of %.0f us to %.0f ms, ",
+                                  "which a port removes only if it does that work much faster"),
+                           100 * g_high, 100 * maybe, small_call_us, maybe_call_us / 1000)
     } else {
       reason[i] <- if (adj < shares[i] * 0.5 && shares[i] >= 0.01) {
         if (!is.null(absorber)) sprintf("most of its time is inside `%s`, which is recommended: porting that one includes this (they are ported together)", absorber)
@@ -258,9 +271,9 @@ write_scan_md <- function(path, result) {
   lines <- c(lines, "## How these numbers are calculated", "",
     sprintf("- **time**: the larger of two measurements of the function's inclusive time. The *profiler* time is `samples x interval` from `Rprof` (unbiased, but it misses very fast functions called many times). The *counting* time comes from a second run with a hook in every package function, minus the hook's own cost (about %.0f us per call, calibrated). `time_source` in `scan.json` says which one a row used; both are stored.",
             result$hook_overhead_us %||% 0),
-    "- **share**: time divided by the workload's wall time. Shares of a caller and its callee overlap.",
+    "- **share**: time divided by the workload's wall time, not counting the loading and byte-compiling of code in the first run. Shares of a caller and its callee overlap.",
     "- **samples**: profiler samples that had the function on the stack. Under 3, a row is noise.",
-    "- **own code / base R**: of the profiler samples that had the function on the stack, the fraction whose innermost frame was package code, or a base/stats/utils function. The remainder is user callbacks and other packages, which stay in R. Package code is what a port removes. Base R time is ambiguous: heavy work (`sort` of a million values) stays, but tiny calls made many times (a 4x4 `solve`, `stopifnot()` per call) disappear into the port. The counting pass counts the calls to those base functions, and a call that averages under 50 us is called *small*; the `small` figure is the part of the base time a port should remove. `-` means too few samples to tell.",
+    "- **own code / base R**: of the profiler samples that had the function on the stack, the fraction whose innermost frame was package code, or a base/stats/utils function. The remainder is user callbacks and other packages, which stay in R. Package code is what a port removes. Base R time is ambiguous: heavy work (`sort` of a million values) stays, but tiny calls made many times (a 4x4 `solve`, `stopifnot()` per call) disappear into the port. The counting pass counts the calls to those base functions, and a call that averages under 50 us is called *small*; the `small` figure is the part of the base time a port should remove. Looping in `apply()`, `lapply()` and the like, and the function they apply, counts as removable however long the call is (not the applied function when it is the user's). Calls of 50 us to 1 ms can raise a row to `consider`, never to `port`. `-` means too few samples to tell.",
     "- **ceiling**: a range, `1 / (1 - share)` for the function's share *after* removing time already counted in a candidate selected earlier. The upper end assumes the base R time can be absorbed, the lower end counts only its own code. Both assume the compiled code takes no time; a real port gets less. For a function that calls user code, the share is first scaled by the own plus base fraction. `-` means blocked or noisy.",
     sprintf("- **recommendation**: `port` when the removable share is at least %.0f%%, `consider` from %.0f%%; blocked, noisy and already-ported functions are skipped. A function that calls a user-supplied function needs at least %.0f%% own code.",
             100 * port_share, 100 * consider_share, 100 * callback_min_own),

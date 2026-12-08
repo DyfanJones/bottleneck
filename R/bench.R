@@ -28,6 +28,8 @@ bn_bench <- function(path = ".", fn, n_recorded = 2, min_time = 0.5, fresh = TRU
 }
 
 bench_impl <- function(path, fn, n_recorded = 2, min_time = 0.5, n_small = 2) {
+  old_wd <- setwd(sandbox_dir())
+  on.exit(setwd(old_wd), add = TRUE)
   ns <- load_pkg(path)
   cdir <- candidate_dir(path, fn)
   oname <- orig_name(fn)

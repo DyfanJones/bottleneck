@@ -16,10 +16,10 @@ manifest_path <- function(path, fn) file.path(candidate_dir(path, fn), "scaffold
 save_scaffold_manifest <- function(path, fn, backend, actions) {
   ops <- Filter(Negate(is.null), lapply(actions, `[[`, "op"))
   f <- manifest_path(path, fn)
-  # Running the scaffold again changes nothing and must not erase what the
-  # first run recorded.
-  if (!length(ops) && file.exists(f)) return(invisible())
   if (!length(ops)) return(invisible())
+  # Running the scaffold again must not erase what earlier runs recorded.
+  earlier <- read_scaffold_manifest(path, fn)
+  if (!is.null(earlier)) ops <- c(earlier$ops, Filter(function(o) !list(o) %in% earlier$ops, ops))
   bn_ensure_dir(dirname(f))
   write_json(list(fn = fn, backend = backend, created = format(Sys.time(), "%Y-%m-%d %H:%M"),
                   ops = ops), f)
@@ -62,6 +62,8 @@ other_manifests <- function(path, fn) {
 #' @export
 bn_unport <- function(path = ".", fn, force = FALSE) {
   path <- normalizePath(path, mustWork = TRUE)
+  restore_db <- keep_build_database(path)
+  on.exit(restore_db(), add = TRUE)
   m <- read_scaffold_manifest(path, fn)
   if (is.null(m)) {
     stop(sprintf("'%s' has no scaffold record in .bottleneck/candidates/%s/, so there is nothing to undo.", fn, fn),
@@ -132,7 +134,9 @@ bn_unport <- function(path = ".", fn, force = FALSE) {
   # What bn_port() added around the function.
   tt <- file.path(path, "inst", "tinytest")
   th <- file.path(path, "tests", "testthat")
-  for (f in c(file.path(th, paste0("test-bottleneck-", fn, ".R")),
+  for (f in c(file.path(path, "tests", paste0("test-bottleneck-", fn, ".R")),
+              file.path(path, "tests", "bottleneck", paste0(fn, ".rds")),
+              file.path(th, paste0("test-bottleneck-", fn, ".R")),
               file.path(th, "fixtures", "bottleneck", paste0(fn, ".rds")),
               file.path(tt, paste0("test_bottleneck_", safe_name(fn), ".R")),
               file.path(tt, "bottleneck", paste0(fn, ".rds")))) {
@@ -167,7 +171,7 @@ remove_created_dirs <- function(path, fn) {
   if (length(left) && all(grepl("\\.(o|so|dll|dylib|a)$", left))) unlink(src, recursive = TRUE)
   files <- Sys.glob(file.path(path, ".bottleneck", "candidates", "*", "created_dirs.txt"))
   dirs <- unique(c(unlist(lapply(files, readLines)),
-                   "tests/testthat/fixtures/bottleneck", "inst/tinytest/bottleneck"))
+                   "tests/testthat/fixtures/bottleneck", "inst/tinytest/bottleneck", "tests/bottleneck"))
   for (d in dirs[order(-nchar(dirs))]) {
     full <- file.path(path, d)
     if (dir.exists(full) && !length(list.files(full, all.files = TRUE, no.. = TRUE))) unlink(full, recursive = TRUE)

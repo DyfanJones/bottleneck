@@ -45,6 +45,14 @@ pkg_fingerprint <- function(path) {
   paste(files, info$size, as.numeric(info$mtime), collapse = "|")
 }
 
+# Building or loading a package that asks for one writes compile_commands.json.
+# Returns a function that puts back what was there.
+keep_build_database <- function(path) {
+  db <- file.path(path, "compile_commands.json")
+  before <- if (file.exists(db)) readBin(db, "raw", file.size(db))
+  function() if (!is.null(before)) writeBin(before, db) else unlink(db)
+}
+
 load_pkg <- function(path, quiet = TRUE, fresh = FALSE) {
   key <- normalizePath(path, mustWork = FALSE)
   fp <- pkg_fingerprint(key)
@@ -53,6 +61,8 @@ load_pkg <- function(path, quiet = TRUE, fresh = FALSE) {
       identical(asNamespace(hit$name), hit$env)) {
     return(hit$env)
   }
+  restore_db <- keep_build_database(key)
+  on.exit(restore_db(), add = TRUE)
   res <- tryCatch({
     build_release(path)
     pkgload::load_all(path, quiet = quiet, export_all = TRUE, compile = FALSE,
@@ -86,6 +96,8 @@ build_release <- function(path, force = FALSE) {
   marker <- file.path(path, ".bottleneck", "build-mode")
   prev <- if (file.exists(marker)) readLines(marker, n = 1, warn = FALSE) else ""
   need_force <- force || !identical(prev, paste0("release:", stamp()))
+  restore_db <- keep_build_database(path)
+  on.exit(restore_db())
   pkgbuild::compile_dll(path, force = need_force, debug = FALSE, quiet = TRUE)
   bn_ensure_dir(dirname(marker))
   writeLines(paste0("release:", stamp()), marker)
@@ -183,4 +195,11 @@ session_cache <- new.env(parent = emptyenv())
 cached_in_session <- function(key, expr) {
   if (!exists(key, envir = session_cache, inherits = FALSE)) assign(key, expr, envir = session_cache)
   get(key, envir = session_cache)
+}
+
+# An empty folder in the session's temporary directory to run package code from.
+sandbox_dir <- function() {
+  d <- file.path(tempdir(), "bn-sandbox")
+  bn_ensure_dir(d)
+  d
 }

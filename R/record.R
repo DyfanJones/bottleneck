@@ -111,8 +111,15 @@ bn_record <- function(path = ".", fn, workload = NULL, max_calls = 500,
         fn, recorded[[1]]$expected$error$message)
   }
 
-  edge <- derive_edge_cases(recorded, original, max_edge)
-  scaled <- derive_scaled_cases(recorded, original, scale_factors, max_elements)
+  # a preserved original is judged under the function's own name
+  judged <- list2env(stats::setNames(list(original), fn), parent = ns)
+  for (n in setdiff(ns_functions(ns), fn)) assign(n, get(n, envir = ns), envir = judged)
+  unsafe <- unsafe_reason(judged, fn)
+  if (!is.null(unsafe)) {
+    msg("NOTE: no edge or scaled cases for %s: %s. Only the calls the workload made are replayed.", fn, unsafe)
+  }
+  edge <- if (is.null(unsafe)) derive_edge_cases(recorded, original, max_edge) else list()
+  scaled <- if (is.null(unsafe)) derive_scaled_cases(recorded, original, scale_factors, max_elements) else list()
 
   write_cases(recorded, file.path(cdir, "calls"), format)
   write_cases(edge, file.path(cdir, "edge"), format)
@@ -272,6 +279,10 @@ capture_args <- function(env, f) {
 # of the arguments: code that changes them in place (compiled routines,
 # environments) must not change what is recorded, or what the next run sees.
 run_capture <- function(f, args, copy = TRUE) {
+  # files written under a relative name land in a scratch folder, not wherever
+  # R happens to have been started
+  old <- setwd(sandbox_dir())
+  on.exit(setwd(old))
   if (copy) args <- fresh_copy(args)
   warnings <- character()
   res <- tryCatch(
@@ -629,8 +640,25 @@ summarise_values <- function(vals) {
     length_min = min(lens), length_max = max(lens),
     has_na = any(vapply(vals[atomic], function(v) length(v) > 0 && anyNA(v), logical(1))),
     attributes = unique(unlist(lapply(vals, function(v) setdiff(names(attributes(v)), c("class"))))),
+    elements = element_types(vals),
     example = describe_obj(vals[[1]])
   )
+}
+
+# The types found under each name of list and data frame values, as
+# "x: double", "id: integer/double". Compiled code has to cope with all of them.
+element_types <- function(vals, max_names = 20L) {
+  lists <- Filter(function(v) is.list(v) && !is.null(names(v)), vals)
+  if (!length(lists)) return(NULL)
+  nms <- utils::head(setdiff(unique(unlist(lapply(lists, names))), ""), max_names)
+  I(vapply(nms, function(n) {
+    types <- unique(unlist(lapply(lists, function(v) {
+      if (!n %in% names(v)) return("absent")
+      x <- .subset2(v, n)
+      if (is.object(x)) class(x)[1] else typeof(x)
+    })))
+    paste0(n, ": ", paste(types, collapse = "/"))
+  }, "", USE.NAMES = FALSE))
 }
 
 length_relation <- function(cases) {

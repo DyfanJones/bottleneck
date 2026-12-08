@@ -2,7 +2,7 @@ Package: bottleneck
 Title: Find Slow R Functions Worth Porting to Compiled Code
 Version: 0.0.0.9000
 Authors@R:
-    person("Dyfan", "Jones", email = "you@example.com", role = c("aut", "cre"))
+    person("Dyfan", "Jones", email = "dyfan.r.jones@gmail.com", role = c("aut", "cre"))
 Description: Profiles an R package's own workload (tests, examples or a
     user-supplied script) to find the functions where time is spent, scores
     how portable each one is to compiled code, records real calls, and
@@ -27,9 +27,12 @@ Suggests:
     pkgbuild,
     Rcpp,
     cpp11,
+    decor,
+    savvy,
     rextendr,
     roxygen2,
     testthat (>= 3.0.0),
+    tinytest,
     waldo,
     qs2,
     withr

@@ -256,7 +256,17 @@ value_diff <- function(e, a, ae = NULL, tolerance = 1e-9) {
     out <- if (is.null(ae)) as.character(all.equal(e, a)) else as.character(ae)
   }
   out <- gsub("\033\\[[0-9;]*m", "", out)  # strip ANSI colour
-  utils::head(out, 15)
+  utils::head(c(precise_diff(e, a, tolerance), out), 15)
+}
+
+# Numbers that differ past the printed digits look identical (and waldo gives up
+# on them): show the first few at full precision.
+precise_diff <- function(e, a, tolerance) {
+  if (!is.numeric(e) || !is.numeric(a) || length(e) != length(a)) return(character())
+  rel <- abs(a - e) / pmax(abs(e), .Machine$double.xmin)
+  i <- utils::head(which(is.finite(rel) & rel > tolerance), 3)
+  if (!length(i)) return(character())
+  sprintf("element %d: expected %.17g, actual %.17g (relative difference %.2g)", i, e[i], a[i], rel[i])
 }
 
 outcome_text <- function(o) {
@@ -316,7 +326,9 @@ run_fresh <- function(fun, args) {
     "options(bottleneck.in_fresh = TRUE); job <- readRDS('%s'); ",
     "res <- do.call(getFromNamespace(job$fun, 'bottleneck'), job$args); ",
     "saveRDS(res, '%s')"), in_file, out_file)
-  status <- system2("Rscript", c("-e", shQuote(script)))
+  err_file <- tempfile(fileext = ".err")
+  status <- system2("Rscript", c("-e", shQuote(script)), stderr = err_file)
+  show_child_messages(err_file)
   if (status != 0 || !file.exists(out_file)) {
     stop(structure(class = c("bn_fresh_failed", "error", "condition"), list(
       message = paste0("Fresh R process failed (status ", status,
@@ -324,4 +336,15 @@ run_fresh <- function(fun, args) {
       call = NULL, status = status)))
   }
   readRDS(out_file)
+}
+
+# What the fresh process wrote to stderr. After a crash R dumps the whole call
+# stack, source of bottleneck's functions included: keep only what crashed.
+show_child_messages <- function(file) {
+  if (!file.exists(file)) return(invisible())
+  lines <- readLines(file, warn = FALSE)
+  at <- grep("*** caught ", lines, fixed = TRUE)[1]
+  if (!is.na(at)) lines <- lines[seq_len(min(length(lines), at + 1L))]
+  if (length(lines)) cat(lines, file = stderr(), sep = "\n")
+  invisible()
 }

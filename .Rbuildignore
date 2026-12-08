@@ -1,3 +1,8 @@
 ^README\.md$
-^tmp/^examples$
+^tmp$
+^examples$
+^plans$
+^archive$
 ^CLAUDE\.md$
+^\.claude$
+^\.codegraph$

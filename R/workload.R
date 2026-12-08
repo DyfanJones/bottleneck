@@ -50,6 +50,10 @@ describe_workload <- function(wl) {
 # Run the workload once in an environment whose parent is the namespace.
 run_workload <- function(path, ns, wl) {
   restore_package_data(ns)
+  # plots go nowhere: without a device R would write Rplots.pdf where it was started
+  grDevices::pdf(NULL)
+  device <- grDevices::dev.cur()
+  on.exit(if (device %in% grDevices::dev.list()) grDevices::dev.off(device))
   env <- new.env(parent = ns)
   errors <- switch(wl$type,
     tests = run_tests(path, env),
@@ -175,7 +179,8 @@ run_tinytest <- function(path, env) {
 # that fails (or calls quit()) shouldn't stop the others; we only want the code
 # paths they exercise.
 test_scripts <- function(path) {
-  list.files(file.path(path, "tests"), pattern = "\\.[Rr]$", full.names = TRUE)
+  f <- list.files(file.path(path, "tests"), pattern = "\\.[Rr]$", full.names = TRUE)
+  f[!grepl("^test-bottleneck-", basename(f))]
 }
 
 run_test_scripts <- function(path, env) {
@@ -239,6 +244,9 @@ failure_detail <- function(expr, index, total, err, env) {
 }
 
 run_examples <- function(path, env) {
+  # examples write files freely: R CMD check runs them in a scratch folder too
+  old_wd <- setwd(sandbox_dir())
+  on.exit(setwd(old_wd))
   rd_files <- list.files(file.path(path, "man"), pattern = "\\.Rd$", full.names = TRUE)
   for (rd in rd_files) {
     out <- tempfile(fileext = ".R")

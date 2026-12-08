@@ -36,32 +36,38 @@ bn_report <- function(path = ".", workload = NULL, end_to_end = TRUE, reps = 3) 
   if (end_to_end && any_ported) {
     wl <- resolve_workload(path, workload)
     ns <- load_pkg(path)
-    time_it <- function(originals) {
-      if (originals) {
-        restore_ports <- use_originals(ns)
-        on.exit(restore_ports())
-      }
-      vapply(seq_len(reps), function(i) {
-        t0 <- hires_time(); run_workload(path, ns, wl); hires_time() - t0
-      }, 0)
-    }
-    before <- stats::median(time_it(TRUE))
-    after <- stats::median(time_it(FALSE))
+    ported <- vapply(Filter(function(r) isTRUE(r$verify$ported), rows), `[[`, "", "fn")
+    times <- time_before_after(ns, function() run_workload(path, ns, wl), reps, watch = ported)
+    before <- times$before
+    after <- times$after
     # the report is pasted into pull requests: no local paths for files in the package
     shown <- sub(paste0(path, "/"), "", describe_workload(wl), fixed = TRUE)
-    ported <- vapply(Filter(function(r) isTRUE(r$verify$ported), rows), `[[`, "", "fn")
     e2e <- list(workload = shown, ports = I(ported), before_s = before, after_s = after,
-                speedup = round(before / after, 2))
-    write_json(e2e, bn_dir(path, "end_to_end.json"))
+                speedup = round(before / after, 2), before_range = times$before_range,
+                after_range = times$after_range, uncalled = I(setdiff(ported, times$called)))
+    # a workload that calls no port measures nothing but noise
+    if (length(times$called)) write_json(e2e, bn_dir(path, "end_to_end.json"))
+    else unlink(bn_dir(path, "end_to_end.json"))
   }
 
   lines <- c(
     sprintf("# bottleneck report: %s", pkg), "",
     sprintf("Generated %s with %s.", format(Sys.time(), "%Y-%m-%d %H:%M"), R.version.string), "",
-    if (!is.null(e2e)) c(
+    if (!is.null(e2e) && length(e2e$uncalled) == length(e2e$ports)) c(
+      "## End to end", "",
+      sprintf("Not measured: the workload (%s) never calls %s.", e2e$workload,
+              paste0("`", e2e$uncalled, "`", collapse = ", ")),
+      ""
+    ),
+    if (!is.null(e2e) && length(e2e$uncalled) < length(e2e$ports)) c(
       "## End to end", "",
       sprintf("Workload (%s): **%s -> %s (%.2fx)**, median of %d runs, with the original R functions as the baseline.",
               e2e$workload, fmt_time(e2e$before_s), fmt_time(e2e$after_s), e2e$speedup, reps),
+      if (e2e$before_range[1] <= e2e$after_range[2]) c("",
+        sprintf("The runs overlap (before %s to %s, after %s to %s): the difference is within run-to-run variation.",
+                fmt_time(e2e$before_range[1]), fmt_time(e2e$before_range[2]),
+                fmt_time(e2e$after_range[1]), fmt_time(e2e$after_range[2]))),
+      if (length(e2e$uncalled)) c("", sprintf("The workload never calls %s.", paste0("`", e2e$uncalled, "`", collapse = ", "))),
       if (grepl("workload\\.R$", e2e$workload)) c("",
         "The workload is a user-written script (`.bottleneck/workload.R`), so this speedup applies to that workload, not to every use of the package."),
       ""
@@ -112,4 +118,33 @@ report_row <- function(r, path) {
   sprintf("| `%s` | %s | %s | %sx | %s | %s: %s -> %s | %s -> %s | %s |", r$fn, r$status, verified,
           b$median_speedup, tiny, last$input, fmt_time(last$old_median_s), fmt_time(last$new_median_s),
           mem(last$old_mem_bytes), mem(last$new_mem_bytes), verdict(v, b))
+}
+
+
+# Median time of `run()` with the originals in place and with the ports. A
+# session's first runs also pay for loading and byte-compiling, so each side is
+# run once untimed, and the timed runs alternate rather than going one side first.
+time_before_after <- function(ns, run, reps, watch = character()) {
+  once <- function(originals) {
+    if (originals) {
+      restore_ports <- use_originals(ns)
+      on.exit(restore_ports())
+    }
+    t0 <- hires_time(); run(); hires_time() - t0
+  }
+  once(TRUE)
+  # the untimed run with the ports also notes which of them are called
+  called <- new.env(parent = emptyenv())
+  watch <- watch[vapply(watch, function(f) exists(f, envir = ns, inherits = FALSE), NA)]
+  restore <- if (length(watch)) {
+    replace_functions(ns, stats::setNames(lapply(watch, function(f) {
+      force(f)
+      inject(get(f, envir = ns), as.call(list(function() assign(f, TRUE, envir = called))))
+    }), watch))
+  }
+  tryCatch(once(FALSE), finally = if (!is.null(restore)) restore())
+  times <- vapply(seq_len(reps), function(i) c(once(TRUE), once(FALSE)), numeric(2))
+  list(before = stats::median(times[1, ]), after = stats::median(times[2, ]),
+       before_range = range(times[1, ]), after_range = range(times[2, ]),
+       called = ls(called, all.names = TRUE))
 }

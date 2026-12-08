@@ -32,7 +32,7 @@ bn_port <- function(path = ".", fn = NULL, backend = NULL, workload = NULL,
   path <- normalizePath(path, mustWork = TRUE)
   rb <- bn_backend(path, backend)
   if (is.null(fn)) {
-    return(port_recommended(path, rb$backend, workload, n_fixture, scaffold, n, confirm))
+    return(port_recommended(path, backend, workload, n_fixture, scaffold, n, confirm))
   }
   cdir <- candidate_dir(path, fn)
   loaded <- load_pkg(path)
@@ -54,7 +54,8 @@ bn_port <- function(path = ".", fn = NULL, backend = NULL, workload = NULL,
   scaf <- NULL
   task_ns <- ns
   if (scaffold) {
-    scaf <- bn_scaffold(path, fn, backend = rb$backend, build = TRUE)
+    # as given: a detected backend must not be written to DESCRIPTION as a choice
+    scaf <- bn_scaffold(path, fn, backend = backend, build = TRUE)
   }
   write_context(path, pkg, rb, scaffolded = scaffold)
   task <- write_task(path, task_ns, fn, rb, scaf)
@@ -91,7 +92,8 @@ port_recommended <- function(path, backend, workload, n_fixture, scaffold, n, co
   chosen <- utils::head(vapply(pick, `[[`, "", "fn"), n)
   skipped <- Filter(function(c) !(c$fn %in% chosen), cands)
 
-  cat(sprintf("\nbottleneck port plan (%s, from the scan of %s):\n", backend_label(backend), sc$created))
+  cat(sprintf("\nbottleneck port plan (%s, from the scan of %s):\n",
+              backend_label(bn_backend(path, backend)$backend), sc$created))
   if (!length(chosen)) {
     cat("  Nothing is recommended. See .bottleneck/SCAN.md for why (workload size, blockers, shares).\n")
     return(invisible(character()))
@@ -174,17 +176,17 @@ backend_guide <- function(backend, pkg) {
       "- No new crate dependencies without stating why in the PR; CRAN needs them vendored."
     ),
     rcpp = c(
-      "- One file per port: `src/<fn>.cpp`, with a `// [[Rcpp::export]]` function named `<fn>_cpp`.",
+      "- One file per port: `src/<fn>.cpp` (`bn_<fn>` if the package already uses that name; TASK.md names it), with a `// [[Rcpp::export]]` function named `<fn>_cpp`.",
       "- Run `Rcpp::compileAttributes()` to regenerate `R/RcppExports.R` and `src/RcppExports.cpp`.",
       "- Use `Rcpp::NumericVector::is_na()` etc. to keep NA semantics; R's NA_real_ is a NaN payload."
     ),
     cpp11 = c(
-      "- One file per port: `src/<fn>.cpp`, with a `[[cpp11::register]]` function named `<fn>_cpp`.",
+      "- One file per port: `src/<fn>.cpp` (`bn_<fn>` if the package already uses that name; TASK.md names it), with a `[[cpp11::register]]` function named `<fn>_cpp`.",
       "- Run `cpp11::cpp_register()` to regenerate `R/cpp11.R` and `src/cpp11.cpp`.",
       "- Use `cpp11::is_na()` and `NA_REAL`/`NA_INTEGER`/`NA_STRING` to keep NA semantics."
     ),
     c = c(
-      "- One file per port: `src/<fn>.c`, exporting `SEXP C_<fn>(SEXP ...)`.",
+      "- One file per port: `src/<fn>.c` (`bn_<fn>` if the package already uses that name; TASK.md names it), exporting `SEXP C_<fn>(SEXP ...)`.",
       sprintf("- Registration is done for you: bottleneck generates `src/init.c`, or, if the package already registers routines by hand (in `init.c`, `init.cpp`, ...), adds the routine to that `R_CallMethodDef` table. Don't edit it. (The package is `%s`.)", pkg),
       "- PROTECT every allocation; check `ISNA()`/`ISNAN()` and `NA_INTEGER` to keep NA semantics.",
       "- Use only R's public C API: no `ATTRIB()`, `LDOUBLE` or `USE_RINTERNALS`. Use `long double`, `Rf_getAttrib()`, or evaluate an R function with `Rf_eval()` (e.g. `is.vector`) to match R semantics exactly.",
@@ -319,7 +321,8 @@ write_task <- function(path, ns, fn, rb, scaf = NULL) {
     }
     sprintf("| `%s` | %s | %s | %s-%s | %s | %s | %s |", nm, g("types"), g("classes"),
             g("length_min"), g("length_max"), g("has_na"), g("default"),
-            if (as.numeric(g("missing_in") %||% 0) > 0) paste0("missing in ", g("missing_in")) else "")
+            paste(c(if (as.numeric(g("missing_in") %||% 0) > 0) paste0("missing in ", g("missing_in")),
+                    if (nzchar(g("elements"))) paste0("holds ", g("elements"))), collapse = "; "))
   }, "")
 
   ret <- sig$returns
@@ -398,6 +401,8 @@ write_task <- function(path, ns, fn, rb, scaf = NULL) {
     sprintf("2. `Rscript -e 'bottleneck::bn_bench(\".\", \"%s\")'` shows a speedup on the scaled cases.", fn),
     if (equivalence_files(path, fn)$framework == "tinytest") {
       sprintf("3. `inst/tinytest/test_bottleneck_%s.R` passes under tinytest (install the package, then `tinytest::test_package()`).", safe_name(fn))
+    } else if (equivalence_files(path, fn)$framework == "script") {
+      sprintf("3. `tests/test-bottleneck-%s.R` passes (install the package, then run it from `tests/` with `Rscript`).", fn)
     } else sprintf("3. `tests/testthat/test-bottleneck-%s.R` passes under `devtools::test()`.", fn)
   )
   lines <- lines[!is.null(lines)]
@@ -486,8 +491,9 @@ write_equivalence_test <- function(path, pkg, fn, n_fixture) {
   note_new_dirs(path, fn, dirname(c(files$test, files$fixture)))
   bn_ensure_dir(dirname(files$fixture))
   saveRDS(fixture, files$fixture, version = 3)
-  if (files$framework == "tinytest") {
-    writeLines(tinytest_equivalence(pkg, fn), files$test)
+  if (files$framework != "testthat") {
+    writeLines(if (files$framework == "tinytest") tinytest_equivalence(pkg, fn)
+               else script_equivalence(pkg, fn), files$test)
     return(invisible())
   }
 
@@ -497,6 +503,8 @@ write_equivalence_test <- function(path, pkg, fn, n_fixture) {
     sprintf("test_that(\"%s matches its R original\", {", fn),
     sprintf("  skip_if_not(exists(\".%s_r\", mode = \"function\"), \"not ported yet\")", fn),
     sprintf("  cases <- readRDS(test_path(\"fixtures\", \"bottleneck\", \"%s.rds\"))", fn),
+    "  old_wd <- setwd(tempdir())  # a case that writes a file must not write it here",
+    "  on.exit(setwd(old_wd))",
     "  # The originals run in a copy of the package without any ports, so that",
     "  # recursion and helpers don't reach the compiled code being tested.",
     sprintf("  ns <- environment(.%s_r)", fn),
@@ -535,9 +543,26 @@ equivalence_files <- function(path, fn) {
     return(list(framework = "tinytest", test = file.path(dir, paste0("test_bottleneck_", safe_name(fn), ".R")),
                 fixture = file.path(dir, "bottleneck", paste0(fn, ".rds"))))
   }
+  if (!length(testthat_files(path)) && length(test_scripts(path))) {
+    dir <- file.path(path, "tests")
+    return(list(framework = "script", test = file.path(dir, paste0("test-bottleneck-", fn, ".R")),
+                fixture = file.path(dir, "bottleneck", paste0(fn, ".rds"))))
+  }
   dir <- file.path(path, "tests", "testthat")
   list(framework = "testthat", test = file.path(dir, paste0("test-bottleneck-", fn, ".R")),
        fixture = file.path(dir, "fixtures", "bottleneck", paste0(fn, ".rds")))
+}
+
+# For R CMD check's plain tests/*.R: the same comparison, failing with stop().
+script_equivalence <- function(pkg, fn) {
+  x <- tinytest_equivalence(pkg, fn)
+  x <- sub("expect_true(inherits(actual, \"error\"), info = case$id)",
+           "if (!inherits(actual, \"error\")) stop(case$id, \": the original fails, the port does not\")", x, fixed = TRUE)
+  x <- sub("expect_identical(typeof(actual), typeof(expected), info = case$id)",
+           "if (!identical(typeof(actual), typeof(expected))) stop(case$id, \": result types differ\")", x, fixed = TRUE)
+  x <- sub("expect_equal(actual, expected, tolerance = 1e-9, info = case$id)",
+           "if (!isTRUE(all.equal(actual, expected, tolerance = 1e-9))) stop(case$id, \": results differ\")", x, fixed = TRUE)
+  append(x, sprintf("library(%s)", pkg), after = 2L)
 }
 
 tinytest_equivalence <- function(pkg, fn) {
@@ -546,6 +571,7 @@ tinytest_equivalence <- function(pkg, fn) {
     sprintf("ns <- asNamespace(\"%s\")", pkg),
     sprintf("if (exists(\".%s_r\", envir = ns, inherits = FALSE)) {", fn),
     sprintf("  cases <- readRDS(file.path(\"bottleneck\", \"%s.rds\"))", fn),
+    "  old_wd <- setwd(tempdir())  # a case that writes a file must not write it here",
     "  # The originals run in a copy of the package without any ports, so that",
     "  # recursion and helpers don't reach the compiled code being tested.",
     "  r <- new.env(parent = ns)",
@@ -571,6 +597,7 @@ tinytest_equivalence <- function(pkg, fn) {
     "      expect_equal(actual, expected, tolerance = 1e-9, info = case$id)",
     "    }",
     "  }",
+    "  setwd(old_wd)",
     "}")
 }
 

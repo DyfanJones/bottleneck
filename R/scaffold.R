@@ -36,6 +36,7 @@ bn_scaffold <- function(path = ".", fn, backend = NULL, build = TRUE) {
   pkg <- pkg_name(path)
   safe <- safe_name(fn)
   check_registration(path, pkg, b)
+  check_routine_free(path, fn, b)
   style <- if (b == "c") c_call_style(path) else "symbol"
 
   actions <- list()
@@ -43,6 +44,9 @@ bn_scaffold <- function(path = ".", fn, backend = NULL, build = TRUE) {
   note <- function(file, what, op = NULL) {
     actions[[length(actions) + 1L]] <<- list(file = file, action = what, op = op)
   }
+  # Saved on the way out, so that bn_unport() can also undo a scaffold that
+  # stopped with an error.
+  on.exit(save_scaffold_manifest(path, fn, b, actions), add = TRUE)
 
   if (rb$source == "argument") {
     old_backend <- desc_get(path, "Config/bottleneck/backend")
@@ -63,6 +67,9 @@ bn_scaffold <- function(path = ".", fn, backend = NULL, build = TRUE) {
   gen_files <- c("R/RcppExports.R", "src/RcppExports.cpp", "R/cpp11.R", "src/cpp11.cpp")
   gen_before <- file.exists(file.path(path, gen_files))
   built <- if (build) scaffold_build(path, pkg, b, note, style) else "skipped: build = FALSE"
+  if (identical(built, "ok") && !routine_bound(path, fn, b)) {
+    built <- sprintf("failed: the compiled routine for '%s' has no binding, so the wrapper cannot call it", fn)
+  }
   for (g in gen_files[!gen_before & file.exists(file.path(path, gen_files))]) {
     note(g, "generated", op = list(kind = "created_file", file = g, shared = TRUE))
   }
@@ -71,7 +78,6 @@ bn_scaffold <- function(path = ".", fn, backend = NULL, build = TRUE) {
 
   res <- list(backend = b, stub = stub, call = backend_call(b, fn, "...", style, pkg),
               actions = actions, build = built)
-  save_scaffold_manifest(path, fn, b, actions)
   print_scaffold(res)
   invisible(res)
 }
@@ -127,6 +133,12 @@ desc_get <- function(path, field) {
   paste(lines[e[1]:e[2]], collapse = " ")
 }
 
+# A new field goes after the last line with text. After a trailing blank line it
+# would start a second record, and R could no longer read the file.
+desc_append <- function(lines, new) {
+  append(lines, new, after = max(0L, which(nzchar(trimws(lines)))))
+}
+
 # Set a single-line field. Returns TRUE if the file changed.
 desc_set <- function(path, field, value) {
   f <- file.path(path, "DESCRIPTION")
@@ -134,7 +146,7 @@ desc_set <- function(path, field, value) {
   new <- paste0(field, ": ", value)
   e <- desc_field_extent(lines, field)
   if (is.null(e)) {
-    lines <- c(lines, new)
+    lines <- desc_append(lines, new)
   } else if (identical(lines[e[1]:e[2]], new)) {
     return(FALSE)
   } else {
@@ -150,7 +162,7 @@ desc_add <- function(path, field, value) {
   lines <- readLines(f, warn = FALSE)
   e <- desc_field_extent(lines, field)
   if (is.null(e)) {
-    writeLines(c(lines, paste0(field, ": ", value)), f)
+    writeLines(desc_append(lines, paste0(field, ": ", value)), f)
     return(TRUE)
   }
   cur <- paste(lines[e[1]:e[2]], collapse = " ")
@@ -413,27 +425,97 @@ compiled_type <- function(b, kind, role = c("arg", "ret")) {
 
 arg_comment <- function(a, kind) {
   one <- function(x) paste(unlist(x), collapse = "/")
-  sprintf("%s: %s%s, length %s-%s%s%s", a$name, one(a$types) %||% "?",
+  if (!length(a$types)) {
+    return(sprintf("%s: not passed by any recorded call%s", a$name,
+                   if (!is.null(a$default)) paste0(", default ", a$default) else ""))
+  }
+  inside <- if (length(a$elements)) paste0("; holds ", paste(unlist(a$elements), collapse = ", ")) else ""
+  sprintf("%s: %s%s, length %s-%s%s%s%s", a$name, one(a$types),
           if (kind == "mixed") " (both integer and double seen)" else "",
           a$length_min %||% "?", a$length_max %||% "?",
           if (isTRUE(a$has_na)) ", NA seen" else "",
-          if (!is.null(a$default)) paste0(", default ", a$default) else "")
+          if (!is.null(a$default)) paste0(", default ", a$default) else "", inside)
 }
 
-stub_path <- function(path, fn, b) {
+# What marks a source file as the one holding a port: it defines the routine the
+# wrapper reaches.
+routine_pattern <- function(fn, b) {
   s <- safe_name(fn)
   switch(b,
-    c = file.path(path, "src", paste0(s, ".c")),
-    rcpp = , cpp11 = file.path(path, "src", paste0(s, ".cpp")),
-    extendr = , savvy = file.path(path, "src", "rust", "src", paste0(s, ".rs")))
+    c = sprintf("SEXP\\s+C_%s\\s*\\(", s),
+    rcpp = , cpp11 = sprintf("\\b%s_cpp\\s*\\(", s),
+    extendr = , savvy = sprintf("\\bfn\\s+%s_rs\\b", s))
+}
+
+defines_routine <- function(file, fn, b) {
+  file.exists(file) && grepl(routine_pattern(fn, b), paste(readLines(file, warn = FALSE), collapse = "\n"), perl = TRUE)
+}
+
+# Files bottleneck or a binding generator writes: never a stub's name.
+reserved_stems <- c("init", "RcppExports", "cpp11", "lib")
+
+# `src/<fn>.<ext>`, unless the package already has something of its own by that
+# name (kit has src/topn.c), then `bn_<fn>`. A source file with another
+# extension counts too: both would compile to the same object file.
+stub_path <- function(path, fn, b) {
+  rust <- b %in% c("extendr", "savvy")
+  dir <- if (rust) file.path(path, "src", "rust", "src") else file.path(path, "src")
+  ext <- switch(b, c = ".c", rcpp = , cpp11 = ".cpp", extendr = , savvy = ".rs")
+  s <- safe_name(fn)
+  stems <- c(s, paste0("bn_", s), paste0("bn_", s, "_", 2:9))
+  # a stub from an earlier run
+  for (stem in stems) {
+    f <- file.path(dir, paste0(stem, ext))
+    if (!stem %in% reserved_stems && defines_routine(f, fn, b)) return(f)
+  }
+  for (stem in stems) {
+    taken <- if (rust) {
+      lib <- file.path(dir, "lib.rs")
+      any(file.exists(file.path(dir, c(paste0(stem, ".rs"), stem)))) ||
+        (file.exists(lib) && any(grepl(sprintf("^\\s*(pub\\s+)?mod\\s+%s\\b", stem), readLines(lib, warn = FALSE))))
+    } else {
+      any(tools::file_path_sans_ext(list.files(dir)[!grepl("\\.(o|so|dll|h|hpp)$", list.files(dir))]) == stem)
+    }
+    if (!stem %in% reserved_stems && !taken) return(file.path(dir, paste0(stem, ext)))
+  }
+  stop("No free file name for the '", fn, "' stub in ", dir, call. = FALSE)
+}
+
+# Stop before changing anything if the package already has a routine by the name
+# the wrapper would call: the build would fail, or the wrapper would reach the
+# package's routine instead of the port.
+check_routine_free <- function(path, fn, b) {
+  if (file.exists(manifest_path(path, fn))) return(invisible())
+  stub <- stub_path(path, fn, b)
+  files <- list.files(file.path(path, "src"), pattern = "\\.(c|cc|cpp|rs)$", recursive = TRUE, full.names = TRUE)
+  files <- files[!grepl("/(target|vendor)/", files) & !basename(files) %in% generated_registration &
+                   normalizePath(files) != normalizePath(stub, mustWork = FALSE)]
+  hit <- files[vapply(files, defines_routine, NA, fn = fn, b = b)]
+  rfiles <- list.files(file.path(path, "R"), pattern = "\\.[Rr]$", full.names = TRUE)
+  ported <- any(vapply(rfiles, function(f) any(grepl(orig_name(fn), readLines(f, warn = FALSE), fixed = TRUE)), NA))
+  if (length(hit) && !ported) {
+    stop(sprintf("%s already defines the routine a port of '%s' would need. Rename it there, or port a different function.",
+                 sub(paste0(path, "/"), "", hit[1], fixed = TRUE), fn), call. = FALSE)
+  }
+  invisible()
+}
+
+# Whether the wrapper can reach the routine: a build can succeed without it.
+routine_bound <- function(path, fn, b) {
+  if (b == "c") return(safe_name(fn) %in% names(c_routines(path)))
+  wrappers <- switch(b, rcpp = "RcppExports.R", cpp11 = "cpp11.R", extendr = "extendr-wrappers.R", savvy = "000-wrappers.R")
+  f <- file.path(path, "R", wrappers)
+  call <- paste0(safe_name(fn), if (b %in% c("rcpp", "cpp11")) "_cpp" else "_rs")
+  file.exists(f) && any(grepl(call, readLines(f, warn = FALSE), fixed = TRUE))
 }
 
 write_stub <- function(path, pkg, fn, b, sig, note) {
   file <- stub_path(path, fn, b)
   rel <- sub(paste0(path, "/"), "", file, fixed = TRUE)
+  mod <- tools::file_path_sans_ext(basename(file))
   if (file.exists(file)) {
     note(rel, "already exists, left unchanged")
-    if (b %in% c("extendr", "savvy")) register_rust_module(path, fn, b, note)
+    if (b %in% c("extendr", "savvy")) register_rust_module(path, mod, b, note)
     return(rel)
   }
   s <- safe_name(fn)
@@ -479,7 +561,7 @@ write_stub <- function(path, pkg, fn, b, sig, note) {
                 sprintf("fn %s_rs(%s) -> %s {", s, paste0(anames, ": ", atype, collapse = ", "),
                         compiled_type(b, rkind, "ret")),
                 sprintf("    todo!(\"%s\")", msg_text), "}", "",
-                "extendr_module! {", sprintf("    mod %s;", s), sprintf("    fn %s_rs;", s), "}"),
+                "extendr_module! {", sprintf("    mod %s;", mod), sprintf("    fn %s_rs;", s), "}"),
     savvy = c(header, "use savvy::savvy;", "",
               "#[savvy]", "#[allow(unused_variables)]",
               sprintf("fn %s_rs(%s) -> %s {", s, paste0(anames, ": ", atype, collapse = ", "),
@@ -490,15 +572,14 @@ write_stub <- function(path, pkg, fn, b, sig, note) {
   writeLines(lines, file)
   note(rel, "stub with typed arguments (implement this)",
        op = list(kind = "created_file", file = rel, stub = TRUE))
-  if (b %in% c("extendr", "savvy")) register_rust_module(path, fn, b, note)
+  if (b %in% c("extendr", "savvy")) register_rust_module(path, mod, b, note)
   rel
 }
 
 # Add `mod <fn>;` (and for extendr, `use <fn>;` in the extendr_module! block)
 # to src/rust/src/lib.rs.
-register_rust_module <- function(path, fn, b, note) {
+register_rust_module <- function(path, s, b, note) {
   lib <- file.path(path, "src", "rust", "src", "lib.rs")
-  s <- safe_name(fn)
   if (!file.exists(lib)) {
     note("src/rust/src/lib.rs", paste0("WARNING: not found; add `mod ", s, ";` yourself"))
     return(invisible())
@@ -679,6 +760,8 @@ write_c_init <- function(path, pkg, note) {
 }
 
 scaffold_build <- function(path, pkg, b, note, style = "symbol") {
+  restore_db <- keep_build_database(path)
+  on.exit(restore_db())
   need <- function(p) requireNamespace(p, quietly = TRUE)
   step <- tryCatch({
     switch(b,

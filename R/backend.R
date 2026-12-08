@@ -54,8 +54,11 @@ detect_backend <- function(path, desc = read.dcf(file.path(path, "DESCRIPTION"))
     if (grepl("extendr-api", txt, fixed = TRUE)) return("extendr")
     if (grepl("savvy", txt, fixed = TRUE)) return("savvy")
   }
-  if (has("Rcpp")) return("rcpp")
-  if (has("cpp11")) return("cpp11")
+  # A package that registers its routines by hand (collapse links to Rcpp, but
+  # does) cannot take generated registration: only a C port fits.
+  by_hand <- !is.null(own_registration(path, pkg_name(path)))
+  if (!by_hand && has("Rcpp")) return("rcpp")
+  if (!by_hand && has("cpp11")) return("cpp11")
 
   src <- file.path(path, "src")
   # C++ that uses neither Rcpp nor cpp11 is written against R's C API

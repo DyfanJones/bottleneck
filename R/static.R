@@ -49,7 +49,7 @@ blocker_rules <- function() {
               "environmentName", "list2env", "as.list.environment")
     ),
     dispatch = list(
-      fns = c("UseMethod", "NextMethod", "standardGeneric", "setMethod",
+      fns = c("all.equal", "UseMethod", "NextMethod", "standardGeneric", "setMethod",
               "setGeneric", "setClass", "setRefClass", "new", "callNextMethod",
               "R6Class", "R6::R6Class", "S7::new_class", "S7::new_generic")
     )
@@ -145,9 +145,30 @@ is_binding <- function(f, pkg_fns = character()) {
     !any(call_heads(b) %in% pkg_fns)
 }
 
+# Functions handed to apply() and friends: `lapply(files, readLines)` reads
+# files just as a call would, so they are checked against the same rules.
+applied_functions <- function(expr) {
+  takes <- c(lapply = "FUN", sapply = "FUN", vapply = "FUN", apply = "FUN", mapply = "FUN",
+             tapply = "FUN", outer = "FUN", Map = "f", Reduce = "f", Filter = "f", do.call = "what")
+  out <- character()
+  walk <- function(e) {
+    if (is.call(e) && is.name(e[[1]]) && as.character(e[[1]]) %in% names(takes)) {
+      h <- as.character(e[[1]])
+      m <- tryCatch(match.call(get(h, envir = baseenv()), e), error = function(err) NULL)
+      v <- m[[takes[[h]]]]
+      if (is.name(v) || is.character(v)) out[length(out) + 1L] <<- as.character(v)[1]
+    }
+    if (is.call(e) || is.pairlist(e)) for (i in seq_along(e)) if (!empty_at(e, i)) walk(e[[i]])
+  }
+  walk(expr)
+  unique(out)
+}
+
 # Static profile for one function: its own blockers and what it calls.
 analyse_function <- function(f, name, pkg_fns) {
   heads <- unique(c(call_heads(body(f)), call_heads(formals(f))))
+  # a formal passed on as FUN is the user's function, whatever it is called
+  used <- unique(c(heads, setdiff(applied_functions(body(f)), names(formals(f)))))
   rules <- blocker_rules()
   blockers <- list()
   add <- function(cat, what) {
@@ -157,15 +178,15 @@ analyse_function <- function(f, name, pkg_fns) {
   ns_pkg <- sub("::.*$", "", heads[grepl("::", heads, fixed = TRUE)])
   ns_calls <- heads[grepl("::", heads, fixed = TRUE)]
 
-  for (h in intersect(heads, rules$network$fns)) add("network", h)
+  for (h in intersect(used, rules$network$fns)) add("network", h)
   for (h in ns_calls[ns_pkg %in% rules$network$pkgs]) add("network", h)
-  for (h in intersect(heads, rules$io$fns)) add("io", h)
-  for (h in intersect(heads, rules$side_effect$fns)) add("side_effect", h)
-  for (h in intersect(heads, rules$nondeterministic$fns)) add("nondeterministic", h)
-  for (h in setdiff(intersect(heads, rules$nse$fns), soft_nse)) add("nse", h)
-  for (h in intersect(heads, rules$nse$pkgs_fns)) add("nse", h)
-  for (h in intersect(heads, rules$environment$fns)) add("environment", h)
-  for (h in intersect(heads, rules$dispatch$fns)) add("dispatch", h)
+  for (h in intersect(used, rules$io$fns)) add("io", h)
+  for (h in intersect(used, rules$side_effect$fns)) add("side_effect", h)
+  for (h in intersect(used, rules$nondeterministic$fns)) add("nondeterministic", h)
+  for (h in setdiff(intersect(used, rules$nse$fns), soft_nse)) add("nse", h)
+  for (h in intersect(used, rules$nse$pkgs_fns)) add("nse", h)
+  for (h in intersect(used, rules$environment$fns)) add("environment", h)
+  for (h in intersect(used, rules$dispatch$fns)) add("dispatch", h)
 
   # Calling a function-valued argument (`f(x)` where f is a formal) means
   # compiled code would have to call back into R on every evaluation, and the
