@@ -456,6 +456,7 @@ random_compare <- function(path, ns, fn, f, tolerance, n, seed, time_budget = 30
   hashes <- new.env(parent = emptyenv())
   compared <- 0L; lenient <- 0L; lenient_example <- NULL
   wrong_type <- 0L; wrong_type_example <- NULL
+  quiet <- list(); quiet_n <- 0L
   differing <- list()
   t0 <- hires_time()
   for (i in seq_len(n)) {
@@ -477,7 +478,11 @@ random_compare <- function(path, ns, fn, f, tolerance, n, seed, time_budget = 30
     actual <- run_capture(f, args)
     cmp <- compare_outcome(expected, actual, tolerance)
     if (!is.null(expected$error)) {
-      if (!cmp$ok) {
+      if (!cmp$ok && !foreign_argument(args, kinds_seen)) {
+        # the original refuses input of a kind it normally gets, the port doesn't
+        quiet_n <- quiet_n + 1L
+        if (length(quiet) < 50L) quiet[[length(quiet) + 1L]] <- args
+      } else if (!cmp$ok) {
         lenient <- lenient + 1L
         lenient_example <- lenient_example %||% expected$error$message
       }
@@ -525,6 +530,7 @@ random_compare <- function(path, ns, fn, f, tolerance, n, seed, time_budget = 30
          expected = outcome_text(expected), actual = outcome_text(actual), diff = cmp$diff,
          file = sub(paste0(path, "/"), "", file.path(rdir, paste0(id, ".rds")), fixed = TRUE))
   })
+  quiet_res <- quiet_divergences(quiet, quiet_n, original, f, kinds_seen, rdir, path)
   note <- c(
     if (calls_compiled_code(originals, fn)) {
       paste("random cases ran compiled code, whose effects outside its arguments (files, shared memory) bottleneck",
@@ -536,5 +542,39 @@ random_compare <- function(path, ns, fn, f, tolerance, n, seed, time_budget = 30
                             wrong_type, wrong_type_example),
     if (length(differing) >= random_max_failures)
       sprintf("random comparison stopped after %d differing cases", random_max_failures))
-  list(compared = compared, differed = length(differing), failures = failures, note = note)
+  list(compared = compared, differed = length(differing), failures = failures, note = note,
+       quiet = quiet_res)
+}
+
+# Inputs of a kind the recorded calls passed, which the original rejects with an
+# error and the port accepts. Not a failure (the port is more lenient), but a
+# caller relying on the error would behave differently. Up to three small
+# examples are kept in random/quiet/.
+quiet_divergences <- function(cases, count, original, f, kinds_seen, rdir, path) {
+  if (!count) return(NULL)
+  is_quiet <- function(args) {
+    e <- run_original(original, args)
+    !is.null(e) && !is.null(e$error) && !foreign_argument(args, kinds_seen) &&
+      is.null(run_capture(f, args)$error)
+  }
+  sizes <- vapply(cases, function(a) as.numeric(utils::object.size(a)), 0)
+  chosen <- cases[utils::head(order(sizes), 3L)]
+  qdir <- file.path(rdir, "quiet")
+  bn_ensure_dir(qdir)
+  examples <- list(); k <- 0L
+  for (args in chosen) {
+    small <- tryCatch(shrink_args(args, is_quiet), error = function(e) args)
+    if (!is_quiet(small)) small <- args
+    expected <- run_original(original, small)
+    if (is.null(expected) || is.null(expected$error)) next
+    k <- k + 1L
+    id <- sprintf("quiet-%04d", k)
+    file <- file.path(qdir, paste0(id, ".rds"))
+    saveRDS(list(id = id, kind = "quiet", label = "the original errors, the port returns a value",
+                 args = small, expected = expected), file)
+    examples[[k]] <- list(args = lapply(small, describe_obj), original_error = expected$error$message,
+                          port_returned = outcome_text(run_capture(f, small)),
+                          file = sub(paste0(path, "/"), "", file, fixed = TRUE))
+  }
+  list(count = count, examples = examples)
 }

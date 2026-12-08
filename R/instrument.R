@@ -245,7 +245,24 @@ new_counter <- function() {
     invisible()
   }
 
+  # Arguments are evaluated before the function's clock starts (see
+  # force_arguments), and the time that took is kept apart.
+  st$forced <- new.env(parent = emptyenv())
+  st$forced_hooks <- new.env(parent = emptyenv())
+  st$formal_names <- new.env(parent = emptyenv())
   st$enter <- function(id, env, f) {
+    nms <- st$formal_names[[id]]
+    if (is.null(nms)) {
+      nms <- setdiff(names(formals(f)), "...")
+      st$formal_names[[id]] <- if (length(nms)) nms else ""
+    }
+    if (!identical(nms, "")) {
+      t_force <- hires_time()
+      ticks <- st$ticks
+      force_arguments(env, nms)
+      st$forced[[id]] <- (st$forced[[id]] %||% 0) + (hires_time() - t_force)
+      st$forced_hooks[[id]] <- (st$forced_hooks[[id]] %||% 0) + (st$ticks - ticks)
+    }
     n <- length(st$stack)
     caller <- if (n) st$stack[[n]] else "<workload>"
     key <- paste0(caller, "\r", id)
@@ -296,6 +313,20 @@ new_counter <- function() {
     invisible()
   }
   st
+}
+
+# R evaluates an argument where the function first uses it, so the time of
+# outer(inner(x)) lands inside outer() even though outer() did none of the work.
+# The counting hook evaluates the supplied arguments first, before the function's
+# clock starts and with the caller still on the stack. A failing argument is left
+# for the function to meet as it would have; defaults are not touched (they may
+# refer to variables the body defines).
+force_arguments <- function(env, names) {
+  for (nm in names) {
+    if (eval(call("missing", as.name(nm)), env)) next
+    tryCatch(get(nm, envir = env, inherits = FALSE), error = function(e) NULL)
+  }
+  invisible()
 }
 
 # `if (sw$on) ...`, with the counter's switch embedded in the call so no
@@ -407,6 +438,13 @@ counter_table <- function(counter) {
     acts = vapply(ids, function(i) counter$acts[[i]] %||% 0, numeric(1)),
     row.names = NULL, stringsAsFactors = FALSE
   )
+}
+
+# Time spent evaluating each function's arguments, with the hooks inside removed.
+counter_forced <- function(counter, full) {
+  ids <- ls(counter$forced, all.names = TRUE)
+  out <- vapply(ids, function(i) max(0, counter$forced[[i]] - (counter$forced_hooks[[i]] %||% 0) * full), 0)
+  stats::setNames(out, ids)
 }
 
 counter_edges <- function(counter) {

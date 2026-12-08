@@ -34,7 +34,10 @@ is hot only because a caller loops over it, the caller is the target.
 Confirm the choice with the user before porting more than one function.
 
 If the package's tests are too small to be representative, ask the user for
-a realistic workload and save it as `.bottleneck/workload.R`.
+a realistic workload and save it as `.bottleneck/workload.R`. Give each call that
+might fail its own top-level expression or its own `local()`: an error stops the
+rest of a loop, and the scan reports which iteration it stopped at, but the time
+of the iterations that never ran is missing from the profile.
 
 ## 2. Prepare the port
 

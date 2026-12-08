@@ -116,7 +116,13 @@ bn_scan <- function(path = ".", workload = NULL, top_n = 20, interval = 0.01,
 
   # Hot = meaningful share of time by either measure.
   denom <- max(total_s, 1e-9)
-  timing$time_s <- pmax(timing$rprof_total_s, timing$incl_s)
+  # The profiler's time for a function still holds the evaluation of its
+  # arguments; the counted time does not (the hook did that first).
+  forced <- counter_forced(counter, overhead)
+  fi <- match(names(forced), timing$fn)
+  rprof_own <- timing$rprof_total_s
+  rprof_own[fi[!is.na(fi)]] <- pmax(0, rprof_own[fi[!is.na(fi)]] - forced[!is.na(fi)])
+  timing$time_s <- pmax(rprof_own, timing$incl_s)
   # R evaluates an argument where it is first used, so in outer(inner(x)) the
   # time of inner() is counted inside outer(). Porting outer() would not remove it.
   lazy <- lazy_argument_time(ns, fns, analysis, edges)

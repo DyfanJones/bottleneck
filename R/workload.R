@@ -49,6 +49,7 @@ describe_workload <- function(wl) {
 
 # Run the workload once in an environment whose parent is the namespace.
 run_workload <- function(path, ns, wl) {
+  restore_package_data(ns)
   env <- new.env(parent = ns)
   errors <- switch(wl$type,
     tests = run_tests(path, env),
@@ -62,6 +63,39 @@ run_workload <- function(path, ns, wl) {
   )
   # Messages about parts of the workload that failed (test scripts only).
   invisible(if (is.character(errors)) errors else character())
+}
+
+# Tests that change the package's own datasets in place (setv(), set_names()...)
+# leave them changed for the next run of the workload, and bottleneck runs it
+# several times in one session: a later run then sees data the first never did
+# (on collapse, a second run of the tests crashed R). The datasets are copied
+# before the first run and put back before each later one.
+data_snapshots <- new.env(parent = emptyenv())
+snapshot_limit <- 200e6
+
+restore_package_data <- function(ns) {
+  ld <- tryCatch(getNamespaceInfo(ns, "lazydata"), error = function(e) NULL)
+  if (is.null(ld) || !length(ls(ld, all.names = TRUE))) return(invisible())
+  key <- environmentName(ns)
+  snap <- data_snapshots[[key]]
+  if (is.null(snap) || !identical(snap$env, ns)) {
+    blobs <- list(); total <- 0
+    for (n in ls(ld, all.names = TRUE)) {
+      b <- serialize(get(n, envir = ld), NULL)
+      total <- total + length(b)
+      if (total > snapshot_limit) { blobs <- list(); break }
+      blobs[[n]] <- b
+    }
+    data_snapshots[[key]] <- list(env = ns, blobs = blobs)
+    return(invisible())      # the first run starts from what is there
+  }
+  for (n in names(snap$blobs)) {
+    tryCatch({
+      if (bindingIsLocked(n, ld)) unlockBinding(n, ld)
+      assign(n, unserialize(snap$blobs[[n]]), envir = ld)
+    }, error = function(e) NULL)
+  }
+  invisible()
 }
 
 run_tests <- function(path, env) {
@@ -163,15 +197,45 @@ eval_each <- function(file, env, label = basename(file), shared = FALSE, package
   fenv <- if (shared) env else new.env(parent = env)
   if (!is.null(package)) fenv$.packageName <- package   # see run_tinytest()
   errs <- character()
-  for (e in exprs) {
+  first <- NULL
+  for (i in seq_along(exprs)) {
+    e <- exprs[[i]]
     stopped <- tryCatch({
       suppressMessages(suppressWarnings(utils::capture.output(eval(e, fenv))))
       FALSE
-    }, error = function(err) { errs <<- c(errs, conditionMessage(err)); FALSE },
-    bn_exit_file = function(c) TRUE)
+    }, error = function(err) {
+      errs <<- c(errs, conditionMessage(err))
+      if (is.null(first)) first <<- failure_detail(e, i, length(exprs), err, fenv)
+      FALSE
+    }, bn_exit_file = function(c) TRUE)
     if (stopped) break
   }
-  if (length(errs)) sprintf("%s: %d error(s), first: %s", label, length(errs), substr(errs[1], 1, 120)) else character()
+  if (length(errs)) {
+    sprintf("%s: %d error(s), first: %s%s", label, length(errs), substr(errs[1], 1, 120), first)
+  } else character()
+}
+
+# Where in a script the first error struck: which top-level expression, the call
+# that failed, and for a `for` loop how far it got (the rest of the loop did not
+# run, so its time is missing from the profile).
+failure_detail <- function(expr, index, total, err, env) {
+  call <- conditionCall(err)
+  where <- sprintf("expression %d of %d", index, total)
+  if (!is.null(call)) where <- sprintf("%s, in `%s`", where, substr(paste(deparse(call), collapse = " "), 1, 60))
+  loop <- ""
+  if (is.call(expr) && identical(expr[[1]], as.name("for")) && is.name(expr[[2]])) {
+    along <- tryCatch(eval(expr[[3]], env), error = function(e) NULL)
+    cur <- tryCatch(get(as.character(expr[[2]]), envir = env), error = function(e) NULL)
+    if (length(along) && !is.null(cur)) {
+      k <- if (is.atomic(along)) match(cur[1], along) else
+        Position(function(v) identical(v, cur), as.list(along))
+      if (!is.na(k) && !is.null(k)) {
+        loop <- sprintf("; its loop stopped at iteration %d of %d, so %d iteration(s) never ran. Give each call its own top-level expression, or wrap it in local(), so one failure loses one call",
+                        k, length(along), length(along) - k)
+      }
+    }
+  }
+  sprintf(" (%s%s)", where, loop)
 }
 
 run_examples <- function(path, env) {

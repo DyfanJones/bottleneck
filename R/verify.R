@@ -90,7 +90,7 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
   notes <- character()
   counts <- list()
   n_fail <- 0L
-  advisory <- character()
+  advisory <- character(); quiet <- NULL
   warn_mismatch <- 0L
   for (case in cases) {
     # If the compiled code takes the process down, this says which case did.
@@ -135,9 +135,13 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
       n_fail <- n_fail + r$differed
       failures <- c(failures, utils::head(r$failures, max_failures - length(failures)))
       notes <- c(r$note, notes)
+      quiet <- r$quiet
     }
   }
 
+  if (!is.null(quiet)) {
+    notes <- c(notes, sprintf("quiet divergence: %d random case(s) the original rejects with an error and the port accepts", quiet$count))
+  }
   if (length(advisory)) {
     notes <- c(notes, sprintf("advisory (not a failure): %d wrong-type input(s) accepted by the original but not by the port, e.g. %s",
                               length(advisory), advisory[1]))
@@ -162,7 +166,7 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
     created = format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"),
     total = total, passed = total - n_fail, failed = n_fail, seed = seed,
     by_kind = counts, evidence = evidence,
-    failures = failures,
+    failures = failures, quiet = quiet,
     notes = utils::head(unique(notes), 20)
   )
   write_json(res, file.path(cdir, "verify.json"))
@@ -263,6 +267,17 @@ outcome_text <- function(o) {
 print_verify <- function(res) {
   cat(sprintf("\nbottleneck verify: %s -> %s (%d/%d passed)\n", res$fn,
               toupper(res$status), res$passed, res$total))
+  if (!is.null(res$quiet) && length(res$quiet$count)) {
+    cat(sprintf(paste0("  QUIET DIVERGENCE: on %d random input(s) of a kind the recorded calls passed, the original\n",
+                       "  raises an error and the port returns a value. Callers that rely on the error will behave\n",
+                       "  differently. Examples (the verdict is capped at 'review' until this is settled):\n"),
+                res$quiet$count))
+    for (e in res$quiet$examples) {
+      cat(sprintf("    %s\n      original: error: %s\n      port:     %s\n      saved:    %s\n",
+                  paste(sprintf("%s = %s", names(e$args), unlist(e$args)), collapse = ", "),
+                  e$original_error, e$port_returned, e$file))
+    }
+  }
   for (f in res$failures) {
     cat(sprintf("  %s [%s]: %s\n", f$case, f$kind, f$reason))
     if (identical(f$kind, "crash") && length(f$label) && nzchar(f$label)) cat("     ", f$label, "\n")

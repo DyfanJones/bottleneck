@@ -100,7 +100,7 @@ rust_keywords <- c("as", "fn", "in", "let", "loop", "match", "mod", "move", "mut
                    "trait", "enum", "const", "static", "super", "true", "false")
 
 safe_arg <- function(x, b) {
-  x <- safe_name(x)
+  x <- if (identical(x, "...")) "dots" else safe_name(x)
   if (grepl("^[0-9]", x)) x <- paste0("a_", x)
   if (b %in% c("extendr", "savvy") && x %in% rust_keywords) x <- paste0(x, "_")
   x

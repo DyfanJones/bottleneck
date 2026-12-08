@@ -61,6 +61,12 @@ port_verdict <- function(verify, bench, whole = NULL) {
     if (verdict == "keep") verdict <- "review"
     reasons <- c(reasons, "the evidence is weak (few recorded calls): a pass is not strong proof of equivalence")
   }
+  q <- verify$quiet
+  if (!is.null(q) && length(q$count) && isTRUE(q$count > 0)) {
+    if (verdict == "keep") verdict <- "review"
+    reasons <- c(reasons, sprintf("quiet divergence: on %d made-up input(s) the original errors and the port returns a value (see verify.json): decide whether callers rely on the error",
+                                  as.integer(q$count)))
+  }
   if (!is.null(whole) && isTRUE(whole$speedup < keep_end_to_end)) {
     if (verdict == "keep") verdict <- "review"
     reasons <- c(reasons, sprintf("the whole workload only runs %.2fx faster (%s%s): probably not worth the compiled code",

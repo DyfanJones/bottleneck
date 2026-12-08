@@ -160,6 +160,11 @@ bn_unport <- function(path = ".", fn, force = FALSE) {
 # Folders another port created are that port's to remove, or this one's if it
 # is the last to leave them empty.
 remove_created_dirs <- function(path, fn) {
+  # the build check leaves object files and a shared library behind; a src/
+  # holding nothing else is only those
+  src <- file.path(path, "src")
+  left <- list.files(src, all.files = TRUE, no.. = TRUE)
+  if (length(left) && all(grepl("\\.(o|so|dll|dylib|a)$", left))) unlink(src, recursive = TRUE)
   files <- Sys.glob(file.path(path, ".bottleneck", "candidates", "*", "created_dirs.txt"))
   dirs <- unique(c(unlist(lapply(files, readLines)),
                    "tests/testthat/fixtures/bottleneck", "inst/tinytest/bottleneck"))
