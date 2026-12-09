@@ -92,6 +92,7 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
   n_fail <- 0L
   advisory <- character(); quiet <- NULL
   warn_mismatch <- 0L
+  lost_class <- character(); n_lost <- 0L
   for (case in cases) {
     # If the compiled code takes the process down, this says which case did.
     if (!is.null(progress)) writeLines(c(case$id, case$label %||% ""), progress)
@@ -102,6 +103,9 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
     cmp <- compare_outcome(case$expected, actual, tolerance)
     if (length(case$expected$warnings) != length(actual$warnings)) {
       warn_mismatch <- warn_mismatch + 1L
+    }
+    if (length(cmp$lost_class)) {
+      lost_class <- union(lost_class, cmp$lost_class); n_lost <- n_lost + 1L
     }
     if (cmp$ok) {
       counts[[k]]$passed <- counts[[k]]$passed + 1L
@@ -142,6 +146,10 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
   if (!is.null(quiet)) {
     notes <- c(notes, sprintf("quiet divergence: %d random case(s) the original rejects with an error and the port accepts", quiet$count))
   }
+  if (n_lost) {
+    notes <- c(notes, sprintf("error class lost on %d case(s): the original raises %s, the port does not",
+                              n_lost, paste(lost_class, collapse = ", ")))
+  }
   if (length(advisory)) {
     notes <- c(notes, sprintf("advisory (not a failure): %d wrong-type input(s) accepted by the original but not by the port, e.g. %s",
                               length(advisory), advisory[1]))
@@ -167,6 +175,7 @@ verify_impl <- function(path, fn, tolerance = 1e-9, max_failures = 5, progress =
     total = total, passed = total - n_fail, failed = n_fail, seed = seed,
     by_kind = counts, evidence = evidence,
     failures = failures, quiet = quiet,
+    lost_error_class = if (n_lost) list(count = n_lost, classes = as.list(lost_class)),
     notes = utils::head(unique(notes), 20)
   )
   write_json(res, file.path(cdir, "verify.json"))
@@ -225,7 +234,11 @@ compare_outcome <- function(expected, actual, tolerance) {
                   diff = paste("original error:", expected$error$message)))
     }
     note <- if (!identical(expected$error$message, actual$error$message)) "error message differs" else NULL
-    return(list(ok = TRUE, note = note))
+    # a caller's tryCatch() matches on class. The plain stop() classes are not
+    # counted: compiled errors carry their own, and nothing is lost by that.
+    lost <- setdiff(unlist(expected$error$class),
+                    c(unlist(actual$error$class), "simpleError", "error", "condition"))
+    return(list(ok = TRUE, note = note, lost_class = lost))
   }
   if (!is.null(actual$error)) {
     return(list(ok = FALSE, reason = "unexpected error",

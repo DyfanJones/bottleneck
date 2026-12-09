@@ -165,7 +165,7 @@ add_recommendations <- function(cands, edges) {
         if (!is.null(absorber)) sprintf("most of its time is inside `%s`, which is recommended: porting that one includes this (they are ported together)", absorber)
         else "most of its time is already counted in a selected candidate"
       } else {
-        sprintf("%.1f%% of the workload: too small to matter", 100 * g)
+        sprintf("a port would remove %.1f%% of the workload, too little to matter", 100 * g)
       }
     }
   }

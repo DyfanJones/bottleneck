@@ -120,6 +120,8 @@ random_change <- function(x, pool) {
     ops <- c(ops, if (length(x)) c("drop", "repeat", "unname", "rename"), "append", "empty")
   } else if (is.atomic(x) && !is.null(x) && is.null(dim(x)) && !is.object(x)) {
     ops <- c(ops, "empty", "append", if (length(x)) c("first", "na", "retype", "repeat"))
+    # R code often accepts a factor where it expects strings; compiled code rarely does
+    if (is.character(x) && length(x)) ops <- c(ops, "factor")
     # counts and positions break at their limits: as likely as all the rest
     if (is.numeric(x) && length(x)) ops <- c(ops, rep("number", length(ops)))
   }
@@ -131,6 +133,7 @@ random_change <- function(x, pool) {
   if (op == "pool") return(pick(pool$values))
   if (op == "pool_attrs") return(with_attrs_of(pick(pool$values), x))
   if (op == "number") return(random_number(x))
+  if (op == "factor") return(factor(x))
   cl <- oldClass(x)
   y <- x
   oldClass(y) <- NULL

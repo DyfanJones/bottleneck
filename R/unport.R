@@ -93,7 +93,7 @@ bn_unport <- function(path = ".", fn, force = FALSE) {
     }
   }
   for (f in names(r_new)) {
-    writeLines(r_new[[f]], file.path(path, f))
+    write_lines(r_new[[f]], file.path(path, f))
     say(f, sprintf("restored %s", fn))
   }
 
@@ -171,7 +171,8 @@ remove_created_dirs <- function(path, fn) {
   if (length(left) && all(grepl("\\.(o|so|dll|dylib|a)$", left))) unlink(src, recursive = TRUE)
   files <- Sys.glob(file.path(path, ".bottleneck", "candidates", "*", "created_dirs.txt"))
   dirs <- unique(c(unlist(lapply(files, readLines)),
-                   "tests/testthat/fixtures/bottleneck", "inst/tinytest/bottleneck", "tests/bottleneck"))
+                   "tests/testthat/fixtures/bottleneck", "tests/testthat/fixtures",
+                   "inst/tinytest/bottleneck", "tests/bottleneck"))
   for (d in dirs[order(-nchar(dirs))]) {
     full <- file.path(path, d)
     if (dir.exists(full) && !length(list.files(full, all.files = TRUE, no.. = TRUE))) unlink(full, recursive = TRUE)
@@ -222,7 +223,7 @@ remove_lines <- function(file, lines) {
     i <- match(l, cur)
     if (!is.na(i)) { cur <- cur[-i]; done <- TRUE }
   }
-  if (done) writeLines(cur, file)
+  if (done) write_lines(cur, file)
   done
 }
 
@@ -232,7 +233,7 @@ remove_block <- function(file, block) {
   n <- length(block)
   for (i in seq_len(max(0L, length(cur) - n + 1L))) {
     if (identical(cur[i:(i + n - 1L)], block)) {
-      writeLines(cur[-(i:(i + n - 1L))], file)
+      write_lines(cur[-(i:(i + n - 1L))], file)
       return(TRUE)
     }
   }
@@ -248,7 +249,7 @@ desc_remove <- function(path, field, value) {
   if (is.null(e)) return(FALSE)
   if (e[1] == e[2]) {                       # the field was created for this value
     if (!grepl(sprintf("^%s:\\s*%s\\s*$", re_escape(field), re_escape(value)), lines[e[1]])) return(FALSE)
-    writeLines(lines[-e[1]], f)
+    write_lines(lines[-e[1]], f)
     return(TRUE)
   }
   idx <- e[1]:e[2]
@@ -257,7 +258,7 @@ desc_remove <- function(path, field, value) {
   k <- max(hit)
   lines <- lines[-k]
   if (k == e[2] && k - 1L >= e[1]) lines[k - 1L] <- sub(",\\s*$", "", lines[k - 1L])
-  writeLines(lines, f)
+  write_lines(lines, f)
   TRUE
 }
 
@@ -269,7 +270,7 @@ desc_restore <- function(path, field, old) {
   if (is.null(e)) return(FALSE)
   rest <- lines[-(e[1]:e[2])]
   out <- if (nzchar(old %||% "")) append(rest, old, after = e[1] - 1L) else rest
-  writeLines(out, f)
+  write_lines(out, f)
   TRUE
 }
 

@@ -67,6 +67,13 @@ port_verdict <- function(verify, bench, whole = NULL) {
     reasons <- c(reasons, sprintf("quiet divergence: on %d made-up input(s) the original errors and the port returns a value (see verify.json): decide whether callers rely on the error",
                                   as.integer(q$count)))
   }
+  lost <- verify$lost_error_class
+  if (!is.null(lost)) {
+    if (verdict == "keep") verdict <- "review"
+    reasons <- c(reasons, sprintf(paste("errors no longer have class %s: tryCatch() on it stops working, and skipping",
+                                        "the original's message formatting can look like a speedup"),
+                                  paste(unlist(lost$classes), collapse = ", ")))
+  }
   if (!is.null(whole) && isTRUE(whole$speedup < keep_end_to_end)) {
     if (verdict == "keep") verdict <- "review"
     reasons <- c(reasons, sprintf("the whole workload only runs %.2fx faster (%s%s): probably not worth the compiled code",

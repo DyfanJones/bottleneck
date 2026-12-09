@@ -23,6 +23,7 @@ Imports:
     tools,
     compiler,
     codetools
+Additional_repositories: https://yutannihilation.r-universe.dev
 Suggests:
     pkgbuild,
     Rcpp,

@@ -84,6 +84,11 @@ Rscript -e 'bottleneck::bn_verify(".", "<fn>")'
 4. Repeat until `status` is `pass`. Don't weaken the comparison or edit
    recordings to make it pass.
 
+Read the notes on a pass too. "error class lost" means a caller's `tryCatch()`
+on that class no longer works: keep those checks in R if you can, or tell the
+user. "differ on an argument of a kind no recorded call passed" can be a wrong
+value (a factor where a string was expected): check which it is.
+
 A status of `inconclusive` means the original failed on every recorded call,
 so nothing shows a port is right. Record calls where the function works on its
 own, or leave it in R. Differences found by random calls are kept in `found/`

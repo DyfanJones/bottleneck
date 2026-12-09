@@ -281,6 +281,20 @@ fn_source <- function(f, name) {
   c(paste0(name, " <- ", src[1]), src[-1])
 }
 
+# Constants the R code reads from the package: compiled code needs their values,
+# and the source shown in the brief only has their names.
+package_values_section <- function(ns, funs, max_lines = 12L) {
+  used <- unique(unlist(lapply(funs, function(f) setdiff(all.vars(body(f)), names(formals(f))))))
+  used <- Filter(function(n) exists(n, envir = ns, inherits = FALSE) && !is.function(get(n, envir = ns)), used)
+  if (!length(used)) return(NULL)
+  shown <- unlist(lapply(used, function(n) {
+    d <- deparse(get(n, envir = ns), width.cutoff = 80L)
+    if (length(d) > max_lines) d <- c(utils::head(d, max_lines), "# ... cut short")
+    c(paste(n, "<-", d[1]), d[-1])
+  }))
+  c("", "Package values it reads:", "", "```r", shown, "```")
+}
+
 write_task <- function(path, ns, fn, rb, scaf = NULL) {
   cdir <- candidate_dir(path, fn)
   sig <- read_json(file.path(cdir, "signature.json"))
@@ -368,6 +382,7 @@ write_task <- function(path, ns, fn, rb, scaf = NULL) {
     fn_source(original, fn),
     unlist(lapply(helpers, function(h) c("", fn_source(ns[[h]], h)))),
     "```",
+    package_values_section(ns, c(list(original), lapply(helpers, function(h) ns[[h]]))),
     if (length(helpers)) c("", sprintf("Helpers above (%s) are called by `%s`; port them inside the same compiled function rather than calling back into R.", pl(helpers), fn)),
     "",
     called_by_section(path, ns, fn, fns, scan_file),

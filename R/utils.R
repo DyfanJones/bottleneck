@@ -53,6 +53,43 @@ keep_build_database <- function(path) {
   function() if (!is.null(before)) writeBin(before, db) else unlink(db)
 }
 
+# writeLines() for files in the target package: an existing file keeps its line
+# endings (CRLF, or no newline at the end), so editing one line changes one line.
+write_lines <- function(lines, file) {
+  eol <- "\n"; end <- TRUE
+  if (file.exists(file) && file.size(file) > 0) {
+    old <- readBin(file, "raw", file.size(file))
+    nl <- which(old == as.raw(10L))
+    if (length(nl) && nl[1] > 1L && old[nl[1] - 1L] == as.raw(13L)) eol <- "\r\n"
+    end <- old[length(old)] == as.raw(10L)
+  }
+  text <- paste(sub("\r$", "", lines), collapse = eol)
+  if (end && length(lines)) text <- paste0(text, eol)
+  writeBin(charToRaw(text), file)
+}
+
+# testthat writes new snapshots, and deletes those of tests it did not get to
+# (a skip is enough), so running the tests as a workload would edit the package.
+# Returns a function that puts the folder back as it was.
+keep_snapshots <- function(path) {
+  dir <- file.path(path, "tests", "testthat", "_snaps")
+  files <- function() list.files(dir, recursive = TRUE, all.files = TRUE)
+  existed <- dir.exists(dir)
+  before <- lapply(stats::setNames(nm = files()), function(f) {
+    readBin(file.path(dir, f), "raw", file.size(file.path(dir, f)))
+  })
+  function() {
+    unlink(file.path(dir, setdiff(files(), names(before))))
+    for (f in names(before)) {
+      to <- file.path(dir, f)
+      if (file.exists(to) && identical(readBin(to, "raw", file.size(to)), before[[f]])) next
+      dir.create(dirname(to), recursive = TRUE, showWarnings = FALSE)
+      writeBin(before[[f]], to)
+    }
+    if (!existed) unlink(dir, recursive = TRUE)
+  }
+}
+
 load_pkg <- function(path, quiet = TRUE, fresh = FALSE) {
   key <- normalizePath(path, mustWork = FALSE)
   fp <- pkg_fingerprint(key)

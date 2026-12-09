@@ -75,7 +75,7 @@ install_claude_skill <- function(path) {
     if (identical(cur, lines)) return(character())
   }
   dir.create(dirname(dest), recursive = TRUE, showWarnings = FALSE)
-  writeLines(lines, dest)
+  write_lines(lines, dest)
   rel
 }
 
@@ -118,6 +118,6 @@ install_agents_block <- function(path) {
     c(cur, if (length(cur) && nzchar(cur[length(cur)])) "", block)
   }
   if (identical(new, cur)) return(character())
-  writeLines(new, dest)
+  write_lines(new, dest)
   rel
 }

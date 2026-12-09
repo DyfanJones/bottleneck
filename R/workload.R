@@ -114,6 +114,8 @@ run_tests <- function(path, env) {
   # Tests may legitimately fail or skip (e.g. network tests); we only want
   # the code paths they exercise. bottleneck's own generated equivalence tests
   # are excluded: they would skew the profile and the end-to-end timings.
+  restore_snapshots <- keep_snapshots(path)
+  on.exit(restore_snapshots())
   suppressMessages(suppressWarnings(
     testthat::test_dir(
       file.path(path, "tests", "testthat"),

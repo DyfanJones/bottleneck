@@ -164,9 +164,13 @@ nothing shows the port is right. If the port returns a value on made-up input
 where the original raises an error, it is flagged as a **quiet divergence** for
 you to judge.
 
+A different error message is only noted. Losing the original's error class (such
+as `rlang_error` from `cli::cli_abort()`) is reported too, because a `tryCatch()`
+on that class stops working.
+
 `bn_bench()` then times both, on large and tiny inputs. `bn_verdict()` weighs the
-two results: a port that is barely faster, slower on small inputs, weakly tested
-or quietly divergent is not marked `keep`. It is advice and changes nothing.
+two results: a port that is barely faster, slower on small inputs, weakly tested,
+quietly divergent or missing an error class is not marked `keep`. It is advice and changes nothing.
 
 ### Functions with side effects
 
@@ -236,7 +240,6 @@ on how much of the workload the function was. Full figures are in
 * Recording evaluates every supplied argument as the function is entered.
 * Stubs use the widest type seen, so inputs like data frames and matrices arrive
   as plain `SEXP` or `Robj`.
-* The savvy backend has not been tried on a real package.
 
 ## License
 
